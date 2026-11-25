@@ -24,6 +24,10 @@ type Metrics struct {
 	backfillNext      prometheus.Gauge
 	backfillKillmails *prometheus.CounterVec
 	blocked           prometheus.Gauge
+	zkillKillmails    prometheus.Gauge
+	zkillDays         prometheus.Gauge
+	daysImported      prometheus.Gauge
+	oldestImported    prometheus.Gauge
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -87,11 +91,28 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_r2z2_blocked",
 			Help: "1 while every request to R2Z2 is held after a 403 or 429.",
 		}),
+		zkillKillmails: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_history_zkill_killmails",
+			Help: "Killmails zKillboard has, the sum of history/totals.json at the last read.",
+		}),
+		zkillDays: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_history_zkill_days",
+			Help: "Days in history/totals.json at the last read.",
+		}),
+		daysImported: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_history_days_imported",
+			Help: "Days of the archive imported at least once.",
+		}),
+		oldestImported: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_history_oldest_imported_day_timestamp_seconds",
+			Help: "Midnight UTC of the oldest day imported: the import runs newest first, so this is how far back it has got.",
+		}),
 	}
 	if reg != nil {
 		reg.MustRegister(m.requests, m.reqTime, m.liveNext, m.livePointer, m.liveKillmails, m.liveSkipped,
 			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync,
-			m.backfillNext, m.backfillKillmails, m.blocked)
+			m.backfillNext, m.backfillKillmails, m.blocked,
+			m.zkillKillmails, m.zkillDays, m.daysImported, m.oldestImported)
 	}
 	return m
 }

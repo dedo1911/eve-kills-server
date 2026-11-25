@@ -8,6 +8,7 @@ vars:
   GIT_SHA:
     sh: git rev-parse --short=12 HEAD 2>/dev/null || echo nogit
   TAG: '{{.TAG | default .GIT_SHA}}'
+  KUBE: '{{.KUBE | default "../kube"}}'
   # Container engine: set ENGINE=podman (or docker) in the environment to
   # choose; otherwise docker if present, else podman.
   ENGINE:
@@ -42,6 +43,12 @@ tasks:
     cmds:
       - '{{.ENGINE}} build --platform linux/amd64 --build-arg VERSION={{.TAG}} -t {{.IMAGE}}:latest .'
       - '{{.ENGINE}} tag {{.IMAGE}}:latest {{.IMAGE}}:{{.TAG}}'
+
+  dashboard:
+    desc: Write the Grafana dashboard into the kube repo (KUBE=../kube)
+    cmds:
+      - python3 scripts/dashboard.py > {{.KUBE}}/clusters/ore/monitoring/dashboards/eve-kills-server.yaml
+      - 'echo "wrote {{.KUBE}}/clusters/ore/monitoring/dashboards/eve-kills-server.yaml: list it in clusters/ore/monitoring/kustomization.yaml if new"'
 
   test:
     desc: Run vet and the unit tests

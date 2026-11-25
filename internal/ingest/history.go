@@ -110,6 +110,7 @@ func (h *History) Sync(ctx context.Context) error {
 	if err != nil {
 		return storeError{err}
 	}
+	h.coverage(totals, states)
 	// Today's archive is not complete until tomorrow.
 	today := killmail.DayOf(h.Now())
 	var pending []killmail.Day
@@ -136,6 +137,8 @@ func (h *History) Sync(ctx context.Context) error {
 			return err
 		}
 		h.Metrics.historyPending.Set(float64(len(pending) - i - 1))
+		states[day] = store.DayState{ZkillTotal: totals[day]}
+		h.coverage(totals, states)
 	}
 	now := h.Now()
 	if err := h.Store.SetHistorySynced(now); err != nil {
@@ -217,4 +220,24 @@ func (h *History) importDay(ctx context.Context, day killmail.Day, total int) er
 	h.Log.Info("day imported", "day", day, "zkill_total", total, "archived", st.Archived,
 		"inserted", st.Inserted, "invalid", invalid, "without_hash", noHash, "took_ms", time.Since(start).Milliseconds())
 	return nil
+}
+
+// coverage sets the gauges that say how much of the archive is in.
+func (h *History) coverage(totals map[killmail.Day]int, states map[killmail.Day]store.DayState) {
+	sum := 0
+	for _, n := range totals {
+		sum += n
+	}
+	h.Metrics.zkillKillmails.Set(float64(sum))
+	h.Metrics.zkillDays.Set(float64(len(totals)))
+	h.Metrics.daysImported.Set(float64(len(states)))
+	var oldest killmail.Day
+	for d := range states {
+		if oldest == 0 || d < oldest {
+			oldest = d
+		}
+	}
+	if oldest != 0 {
+		h.Metrics.oldestImported.Set(float64(oldest.Time().Unix()))
+	}
 }

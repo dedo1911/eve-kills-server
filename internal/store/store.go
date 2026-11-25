@@ -14,6 +14,7 @@
 //	m r2z2-next         next R2Z2 sequence to fetch: <seq:8>
 //	m r2z2-backfill     backfill of the feed published before the first start: <next:8> <end:8>
 //	m history-synced    last finished pass of the history import: <unix:8>
+//	n <id:8>            name cache of the compatibility layer, JSON
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -651,6 +652,45 @@ func (s *Store) withRecord(id int64, fn func(rec []byte) error) error {
 
 // Metrics returns Pebble's metrics.
 func (s *Store) Metrics() *pebble.Metrics { return s.db.Metrics() }
+
+// prefixName keys the name cache of the compatibility layer: n <id:8>.
+const prefixName = 'n'
+
+// Names returns the cached name records of the given IDs (see package
+// names); IDs without one are left out.
+func (s *Store) Names(ids []int64) (map[int64][]byte, error) {
+	out := make(map[int64][]byte, len(ids))
+	for _, id := range ids {
+		v, closer, err := s.db.Get(nameKey(id))
+		if errors.Is(err, pebble.ErrNotFound) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		out[id] = append([]byte(nil), v...)
+		closer.Close()
+	}
+	return out, nil
+}
+
+// PutNames caches name records. They are not synced: a crash loses at most
+// the last few, which are asked again.
+func (s *Store) PutNames(recs map[int64][]byte) error {
+	b := s.db.NewBatch()
+	defer b.Close()
+	for id, v := range recs {
+		b.Set(nameKey(id), v, nil)
+	}
+	return b.Commit(pebble.NoSync)
+}
+
+func nameKey(id int64) []byte {
+	k := make([]byte, 9)
+	k[0] = prefixName
+	binary.BigEndian.PutUint64(k[1:], uint64(id))
+	return k
+}
 
 func encodeRecord(src Source, rec []byte) []byte {
 	v := make([]byte, 2+len(rec))

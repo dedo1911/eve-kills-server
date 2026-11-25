@@ -28,9 +28,11 @@ import (
 
 	"github.com/dedo1911/eve-kills-server/internal/config"
 	"github.com/dedo1911/eve-kills-server/internal/ingest"
+	"github.com/dedo1911/eve-kills-server/internal/names"
 	"github.com/dedo1911/eve-kills-server/internal/r2z2"
 	"github.com/dedo1911/eve-kills-server/internal/server"
 	"github.com/dedo1911/eve-kills-server/internal/store"
+	"github.com/dedo1911/eve-kills-server/internal/wk"
 )
 
 var version = "dev"
@@ -57,6 +59,10 @@ func run() error {
 		r2z2Rate        = flag.Float64("r2z2-rate", env.Float("R2Z2_RATE", 2), "requests a second to R2Z2, all of them (R2Z2_RATE); zKillboard allows 15 per IP, shared with the rest of the cluster")
 		r2z2Block       = flag.Duration("r2z2-block", env.Duration("R2Z2_BLOCK", 15*time.Minute), "hold every R2Z2 request this long after a 403 or 429 (R2Z2_BLOCK)")
 		readyAfterHist  = flag.Bool("ready-after-history", env.Bool("READY_AFTER_HISTORY", true), "report ready only once the history import has finished a pass (READY_AFTER_HISTORY)")
+		compatAddr      = flag.String("compat", env.String("COMPAT_ADDR", ":4004"), "wanderer-kills-compatible API address, empty to disable (COMPAT_ADDR)")
+		esiURL          = flag.String("esi", env.String("ESI_URL", "https://esi.evetech.net"), "ESI base URL, for the names of the compatible API (ESI_URL)")
+		esiRate         = flag.Float64("esi-rate", env.Float("ESI_RATE", 10), "requests a second to ESI for names and tickers (ESI_RATE)")
+		sdeURL          = flag.String("sde", env.String("SDE_URL", "http://eve-sde-server.dedo1911.svc.cluster.local:8080"), "eve-sde-server base URL, for ship names, empty to leave them out (SDE_URL)")
 		history         = flag.Bool("history", env.Bool("HISTORY", true), "import R2Z2's daily archives (HISTORY)")
 		historyInterval = flag.Duration("history-interval", env.Duration("HISTORY_INTERVAL", time.Hour), "time between two checks of the archive totals (HISTORY_INTERVAL)")
 		historyPause    = flag.Duration("history-pause", env.Duration("HISTORY_PAUSE", time.Second), "wait between two days of an import (HISTORY_PAUSE)")
@@ -219,9 +225,41 @@ func run() error {
 		apiLn.Close()
 		return err
 	}
-	errc := make(chan error, 4)
+	errc := make(chan error, 8)
 	go func() { errc <- serve(api, apiLn) }()
 	go func() { errc <- serve(adminSrv, adminLn) }()
+
+	// The wanderer-kills-compatible API, on its own port: the public route
+	// only reaches LISTEN_ADDR.
+	var compatSrv *http.Server
+	if *compatAddr != "" {
+		resolver := &names.Resolver{
+			Store: st, ESI: *esiURL, SDE: *sdeURL, UserAgent: *userAgent,
+			Log: log.With("component", "names"), Limiter: rate.NewLimiter(rate.Limit(*esiRate), 1),
+			Metrics: names.NewMetrics(reg),
+		}
+		wm := wk.NewMetrics(reg)
+		shaper := &wk.Shaper{Names: resolver}
+		hub := &wk.Hub{Store: st, Shaper: shaper, Log: log.With("component", "compat"), Metrics: wm}
+		go resolver.RunTickers(base)
+		go hub.Run(base)
+		compat := &wk.Server{Hub: hub, Store: st, Shaper: shaper, Log: log.With("component", "compat"), Metrics: wm}
+		compatSrv = &http.Server{
+			Addr:              *compatAddr,
+			Handler:           compat.Handler(),
+			BaseContext:       func(net.Listener) context.Context { return base },
+			ReadHeaderTimeout: 5 * time.Second,
+			IdleTimeout:       5 * time.Minute,
+			MaxHeaderBytes:    64 << 10,
+			ErrorLog:          slog.NewLogLogger(log.Handler(), slog.LevelDebug),
+		}
+		compatLn, err := net.Listen("tcp", *compatAddr)
+		if err != nil {
+			return err
+		}
+		go func() { errc <- serve(compatSrv, compatLn) }()
+		log.Info("compatible API listening", "addr", compatLn.Addr().String())
+	}
 	ready.Store(true)
 	log.Info("listening", "addr", apiLn.Addr().String(), "admin", adminLn.Addr().String())
 
@@ -282,6 +320,10 @@ func run() error {
 		// write was synced, so exiting without closing loses nothing.
 		closeStore = false
 		log.Warn("API shutdown", "err", err)
+	}
+	if compatSrv != nil {
+		// The streams and sockets ended with base; this drains the rest.
+		compatSrv.Shutdown(ctx)
 	}
 	adminSrv.Shutdown(ctx)
 	wg.Wait()

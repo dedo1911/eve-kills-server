@@ -87,6 +87,73 @@ Go's HTTP client does by default; a day shrinks about seven times.
 Killmails by ID and days carry `Cache-Control: max-age=300`, because a
 killmail zKillboard reprocesses changes.
 
+## wanderer-kills compatibility
+
+On a second port, `COMPAT_ADDR` (`:4004`, the port wanderer-kills used),
+the server answers like wanderer-kills 1.6.2 did, so its clients moved over
+by changing a URL. The port is in the Service but not in the public route.
+The code is in [internal/wk](internal/wk).
+
+```
+GET /api/v1/kills/stream         SSE: every killmail of the live feed (zkillbot, capsuleers-killfeed)
+GET /api/v1/killmail/{id}        {"data": killmail, "timestamp": ...}, 404 if unknown (capsuleers' gap recovery)
+GET /socket/websocket?vsn=       Phoenix Channels, topic killmails:lobby (Wanderer vsn=2.0.0, wanderer-notifier vsn=1.0.0)
+```
+
+The killmail is in wanderer-kills' live shape, checked against what it
+sent in production for the same killmail (`TestShapeMatchesWandererKills`):
+`kill_time` and `system_id` instead of `killmail_time` and
+`solar_system_id`, no items, `zkb` without `href`, `attackerCount` and
+`totalDroppableValue`, null keys left out, plus `character_name` and
+`ship_name` on the victim and every attacker. wanderer-kills declared
+corporation and alliance names and tickers but never filled them in; here
+they are filled in when known.
+
+- **SSE.** `retry: 2000`, then one `data: <json>` per killmail and a `:
+  ping` comment after 10 s of silence. `system_ids=` picks systems; without
+  it the stream has them all. No resume, as before.
+- **WebSocket.** Join `killmails:lobby` with `{systems, character_ids}`; the
+  reply is `{status: "connected", subscription_id, subscribed_systems,
+  subscribed_characters}`. A second join replaces the subscription
+  (wanderer-notifier rejoins when its tracked systems change).
+  `subscribe_systems`, `unsubscribe_systems`, `subscribe_characters`,
+  `unsubscribe_characters` and `get_status` answer like wanderer-kills. A
+  join, and every newly subscribed system, gets a preload: up to 5
+  killmails per system from the last 24 hours, newest first, in one
+  `killmail_update` per system with `preload: true`. Live killmails come
+  one per `killmail_update`, for the subscribed systems, or with no system
+  subscribed for the subscribed characters. Heartbeats on topic `phoenix`
+  get a reply; a socket silent for 60 s, pings included, is closed.
+- **Differences, on purpose.** wanderer-kills sent every live killmail
+  twice on the WebSocket, dropped killmails published more than an hour
+  after the kill, kept two days in memory and forgot them on restart. Here
+  a killmail goes out once (a reprocessed one is not sent again), late
+  ones go out too, and the preload and the lookup read the whole archive.
+  `kill_count_update` and the preload status events never fired in
+  wanderer-kills and are not sent.
+- **A client that falls 1000 killmails behind** is disconnected; it
+  reconnects and gets a preload.
+
+### Names
+
+Names are looked up at serve time and cached in the database (key `n`);
+the stored records stay as zKillboard sent them.
+
+- Characters, corporations and alliances: ESI `POST /universe/names`, up
+  to 1000 IDs a request. ESI refuses a whole batch over one unknown ID, so
+  a refused batch is split in half until the bad IDs are alone, and those
+  are remembered as missing for a day. Names are trusted for 7 days.
+- Corporation and alliance tickers: `/corporations/{id}` and
+  `/alliances/{id}`, fetched in the background for 30 days, and added to
+  killmails once known.
+- Ship names: eve-sde-server (`SDE_URL`), one batch request, cached for the
+  life of the process.
+
+ESI's error budget is per IP and shared with vip-portal-be, so no request
+goes out while `X-ESI-Error-Limit-Remain` is 50 or less, until the window
+resets. A live killmail waits at most 3 s for its names, and goes out
+without the ones not known by then.
+
 ## How the data gets in
 
 Three loops run in the process, all against R2Z2. zKillboard's terms are a
@@ -186,6 +253,7 @@ h <day:4>           history import state of the day, JSON
 m r2z2-next         next R2Z2 sequence to fetch
 m r2z2-backfill     backfill cursor and end
 m history-synced    last finished pass of the history import
+n <id:8>            name cache of the compatible API, JSON
 ```
 
 ### Size
@@ -266,6 +334,10 @@ Every setting is a flag or an environment variable; the flag wins.
 | `HISTORY_INTERVAL` | `1h` | time between two reads of `totals.json` once nothing is left |
 | `HISTORY_PAUSE` | `1s` | wait between two days of an import |
 | `READY_AFTER_HISTORY` | `true` | fail `/readyz` until the history import has finished a pass |
+| `COMPAT_ADDR` | `:4004` | wanderer-kills-compatible API, empty to disable |
+| `ESI_URL` | `https://esi.evetech.net` | names for the compatible API |
+| `ESI_RATE` | `10` | requests a second to ESI for names and tickers |
+| `SDE_URL` | `http://eve-sde-server.dedo1911.svc.cluster.local:8080` | ship names, empty to leave them out |
 | `MAX_BATCH` | `1000` | IDs per batch request |
 | `LOG_LEVEL` | `info` | |
 | `SHUTDOWN_DELAY` | `2s` | wait after SIGTERM before stopping |
@@ -276,6 +348,13 @@ loops, ends the long polls and drains requests for up to 15 s. Every write
 is synced, so a kill at any point loses nothing.
 
 ## Metrics
+
+The Grafana dashboard (uid `eve-kills-server`) is generated by
+[scripts/dashboard.py](scripts/dashboard.py) into the kube repo (`task
+dashboard`). Its first row says how much of zKillboard's archive is in:
+killmails stored over zKillboard's total, days imported over the days in
+`totals.json`, how far back the import has got and how many days are left.
+The kube repo also has the alerts (PrometheusRule `eve-kills-server`).
 
 On `ADMIN_ADDR`, `/metrics`:
 
@@ -293,6 +372,15 @@ On `ADMIN_ADDR`, `/metrics`:
 - `evekills_history_days_total{result=imported|missing|failed}`,
   `evekills_history_killmails_total{result=new|known|invalid}`,
   `evekills_history_pending_days`, `evekills_history_last_sync_timestamp_seconds`
+- `evekills_history_zkill_killmails`, `evekills_history_zkill_days`,
+  `evekills_history_days_imported`, `evekills_history_oldest_imported_day_timestamp_seconds`:
+  the archive's coverage
+- `evekills_compat_connections{kind=sse|v1|v2}`, `evekills_compat_killmails_sent_total{kind}`,
+  `evekills_compat_preloads_total`, `evekills_compat_dropped_subscribers_total`,
+  `evekills_compat_frames_total{event}`, `evekills_compat_killmail_lookups_total{result}`
+- `evekills_names_lookups_total{result}`, `evekills_names_tickers_total{result}`,
+  `evekills_names_esi_requests_total{code}`, `evekills_names_sde_requests_total{code}`,
+  `evekills_names_esi_budget_holds_total`
 - `evekills_store_killmails`, `evekills_store_days`, `evekills_store_disk_bytes`,
   `evekills_store_sstables`, `evekills_store_read_amplification`,
   `evekills_store_compactions_total`, `evekills_store_block_cache_{hits,misses}_total`,
