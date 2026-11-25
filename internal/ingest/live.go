@@ -91,6 +91,9 @@ func (l *Live) defaults() {
 // the store fails.
 func (l *Live) Run(ctx context.Context) error {
 	l.defaults()
+	// The live feed's requests go before the backfill's and the history
+	// import's (see r2z2.Urgent).
+	ctx = r2z2.Urgent(ctx)
 	next, err := l.start(ctx)
 	if err != nil {
 		return err

@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/time/rate"
@@ -55,9 +56,30 @@ type Client struct {
 	// BlockFor is how long every request waits after a 403 or a 429 that
 	// asks for less (zKillboard bans an IP over its limit for an hour).
 	BlockFor time.Duration
+	// UrgentGrace is how long requests without the Urgent mark keep
+	// waiting after an urgent one ends, so the live feed can send its next
+	// request before them while it catches up. Default 1s.
+	UrgentGrace time.Duration
 
 	mu           sync.Mutex
 	blockedUntil time.Time
+	urgent       atomic.Int32
+	lastUrgent   atomic.Int64
+}
+
+type urgentKey struct{}
+
+// Urgent marks a context whose requests go before the others: while one is
+// waiting or running, and for UrgentGrace after it, the requests without
+// the mark wait. The live feed uses it, so a big fight is read at the full
+// rate while the backfill and the history import pause.
+func Urgent(ctx context.Context) context.Context {
+	return context.WithValue(ctx, urgentKey{}, true)
+}
+
+func isUrgent(ctx context.Context) bool {
+	v, _ := ctx.Value(urgentKey{}).(bool)
+	return v
 }
 
 // BlockedUntil returns when requests resume after a 403 or 429; zero when
@@ -71,22 +93,40 @@ func (c *Client) BlockedUntil() time.Time {
 	return c.blockedUntil
 }
 
-// wait holds a request until the client is not blocked and the limiter
-// has a token.
-func (c *Client) wait(ctx context.Context) error {
+// wait holds a request until the client is not blocked, no urgent request
+// goes first, and the limiter has a token.
+func (c *Client) wait(ctx context.Context, urgent bool) error {
 	if until := c.BlockedUntil(); !until.IsZero() {
-		t := time.NewTimer(time.Until(until))
-		defer t.Stop()
-		select {
-		case <-ctx.Done():
+		if !sleepCtx(ctx, time.Until(until)) {
 			return ctx.Err()
-		case <-t.C:
 		}
 	}
-	if c.Limiter != nil {
-		return c.Limiter.Wait(ctx)
+	if c.Limiter == nil {
+		return nil
 	}
-	return nil
+	if !urgent {
+		grace := c.UrgentGrace
+		if grace <= 0 {
+			grace = time.Second
+		}
+		for c.urgent.Load() > 0 || time.Since(time.Unix(0, c.lastUrgent.Load())) < grace {
+			if !sleepCtx(ctx, 50*time.Millisecond) {
+				return ctx.Err()
+			}
+		}
+	}
+	return c.Limiter.Wait(ctx)
+}
+
+func sleepCtx(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
 }
 
 func (c *Client) block(retryAfter time.Duration) {
@@ -234,7 +274,15 @@ func (c *Client) get(ctx context.Context, kind, path string, timeout time.Durati
 	if hc == nil {
 		hc = http.DefaultClient
 	}
-	if err := c.wait(ctx); err != nil {
+	urgent := isUrgent(ctx)
+	if urgent {
+		c.urgent.Add(1)
+		defer func() {
+			c.lastUrgent.Store(time.Now().UnixNano())
+			c.urgent.Add(-1)
+		}()
+	}
+	if err := c.wait(ctx, urgent); err != nil {
 		return err
 	}
 	start := time.Now()

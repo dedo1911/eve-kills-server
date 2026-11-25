@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -72,6 +73,45 @@ func TestLimiter(t *testing.T) {
 	// 20 a second, burst 1: the fifth request goes out 200 ms after the first.
 	if took := time.Since(start); took < 190*time.Millisecond {
 		t.Fatalf("5 requests in %v", took)
+	}
+}
+
+func TestUrgentGoesFirst(t *testing.T) {
+	srv := server(t)
+	c := &Client{BaseURL: srv.URL, UserAgent: "test/1", Limiter: rate.NewLimiter(20, 1), UrgentGrace: 200 * time.Millisecond}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	// The history import and the backfill: requests as fast as allowed.
+	var background atomic.Int64
+	for range 2 {
+		go func() {
+			for ctx.Err() == nil {
+				if _, err := c.Sequence(ctx); err == nil {
+					background.Add(1)
+				}
+			}
+		}()
+	}
+	time.Sleep(200 * time.Millisecond)
+
+	// The live feed catching up: ten requests take the whole budget.
+	before := background.Load()
+	start := time.Now()
+	live := Urgent(context.Background())
+	for range 10 {
+		if _, err := c.Sequence(live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	took := time.Since(start)
+	during := background.Load() - before
+	if took > 700*time.Millisecond || during > 2 {
+		t.Fatalf("10 urgent requests took %v, %d background ones went between", took, during)
+	}
+	// After the grace the others go on.
+	time.Sleep(600 * time.Millisecond)
+	if background.Load()-before-during < 3 {
+		t.Fatal("background requests did not resume")
 	}
 }
 

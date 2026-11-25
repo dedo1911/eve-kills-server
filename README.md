@@ -101,6 +101,17 @@ or longer if `Retry-After` asks. In November 2026 the other R2Z2 client in
 the cluster is wanderer-kills, at up to 10 a second while it catches up a
 backlog: two replicas of this server at 2 each keep the total at 14.
 
+The live feed goes first. While one of its requests waits or runs, and for
+a second after (`r2z2.Urgent`), the backfill and the history import wait,
+so a fight is read at the full rate and they resume once the feed is back
+at its head. Nothing is queued here: R2Z2 is the queue, numbered files
+kept for at least a day. When zKillboard publishes faster than the budget,
+the cursor falls behind and catches up afterwards. The busiest day on
+record, 2018-03-03, had 42,399 killmails, 3,320 in its busiest hour (0.9 a
+second) and 224 in its busiest minute (3.7 a second), counted by
+killmail_time. At 2 a second the feed lags a few minutes at most on a day
+like that, if zKillboard publishes them as they happen.
+
 **Live feed** ([internal/ingest/live.go](internal/ingest/live.go)). It
 fetches `ephemeral/{N}.json`, stores the killmail and moves to N+1. A 404
 past the feed's pointer (`sequence.json`, which trails the newest file by up
