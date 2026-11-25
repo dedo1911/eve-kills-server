@@ -1,0 +1,87 @@
+package ingest
+
+import (
+	"strconv"
+	"time"
+
+	"github.com/prometheus/client_golang/prometheus"
+)
+
+// Metrics are the ingest counters. NewMetrics(nil) makes unregistered ones,
+// for tests.
+type Metrics struct {
+	requests         *prometheus.CounterVec
+	reqTime          *prometheus.HistogramVec
+	liveNext         prometheus.Gauge
+	livePointer      prometheus.Gauge
+	liveKillmails    *prometheus.CounterVec
+	liveSkipped      *prometheus.CounterVec
+	liveUploaded     prometheus.Gauge
+	historyDays      *prometheus.CounterVec
+	historyKillmails *prometheus.CounterVec
+	historyPending   prometheus.Gauge
+	historyLastSync  prometheus.Gauge
+}
+
+// NewMetrics creates the metrics and registers them on reg when it is not
+// nil.
+func NewMetrics(reg prometheus.Registerer) *Metrics {
+	m := &Metrics{
+		requests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_r2z2_requests_total",
+			Help: "Requests to R2Z2 by kind (sequence, ephemeral, totals, hashes, raw) and status code; 0 is a transport error.",
+		}, []string{"kind", "code"}),
+		reqTime: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "evekills_r2z2_request_duration_seconds",
+			Help:    "Time of a request to R2Z2, body included, by kind.",
+			Buckets: []float64{.025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60},
+		}, []string{"kind"}),
+		liveNext: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_live_next_sequence",
+			Help: "The next R2Z2 sequence the live feed will fetch.",
+		}),
+		livePointer: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_live_pointer_sequence",
+			Help: "The sequence R2Z2's sequence.json gave last; it trails the newest file by up to 51.",
+		}),
+		liveKillmails: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_live_killmails_total",
+			Help: "Killmails stored from the live feed: new, or updated (sent again by zKillboard, or first imported from the archive).",
+		}, []string{"result"}),
+		liveSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_live_skipped_sequences_total",
+			Help: "Sequences the live feed moved past without a killmail: hole (missing while later ones exist), expired (gone from R2Z2 before being read), invalid (not a killmail).",
+		}, []string{"reason"}),
+		liveUploaded: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_live_last_upload_timestamp_seconds",
+			Help: "uploaded_at of the newest killmail read from the live feed.",
+		}),
+		historyDays: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_history_days_total",
+			Help: "Days of R2Z2's archive processed: imported, missing (no archive), failed.",
+		}, []string{"result"}),
+		historyKillmails: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_history_killmails_total",
+			Help: "Killmails read from R2Z2's archive: new, known (already stored), invalid.",
+		}, []string{"result"}),
+		historyPending: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_history_pending_days",
+			Help: "Days whose count in totals.json differs from the one last imported.",
+		}),
+		historyLastSync: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_history_last_sync_timestamp_seconds",
+			Help: "When the history import last finished a pass with nothing left to import.",
+		}),
+	}
+	if reg != nil {
+		reg.MustRegister(m.requests, m.reqTime, m.liveNext, m.livePointer, m.liveKillmails, m.liveSkipped,
+			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync)
+	}
+	return m
+}
+
+// ObserveRequest is the r2z2.Client Observe hook.
+func (m *Metrics) ObserveRequest(kind string, status int, took time.Duration) {
+	m.requests.WithLabelValues(kind, strconv.Itoa(status)).Inc()
+	m.reqTime.WithLabelValues(kind).Observe(took.Seconds())
+}

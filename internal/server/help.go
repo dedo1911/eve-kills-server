@@ -1,0 +1,39 @@
+package server
+
+import (
+	"fmt"
+	"net/http"
+	"strings"
+)
+
+// index answers / with a short help in plain text.
+func (s *Server) index(w http.ResponseWriter, r *http.Request) {
+	var b strings.Builder
+	fmt.Fprintf(&b, "eve-kills-server %s\n", s.version)
+	fmt.Fprintf(&b, "EVE Online killmails mirrored from zKillboard's R2Z2: %d stored.\n\n", s.store.Total())
+	b.WriteString(`A killmail is CCP's ESI killmail with zKillboard's metadata in "zkb", like
+https://zkillboard.com/api/killID/{id}/ without the array. Killmails from the
+live feed carry zKillboard's values and labels; older ones come from R2Z2's
+daily archive, which has only the hash: their zkb is {"hash": "..."}.
+
+GET  /v1/meta                         counts, newest feed sequence, ingest state
+GET  /v1/killmails/{id}               one killmail
+GET  /api/killID/{id}/                the same as zKillboard answers it: [killmail], [] if unknown
+GET  /v1/killmails/batch?ids=1,2,3    killmails by ID, as one object keyed by ID
+POST /v1/killmails/batch              same, body {"ids": [1, 2, 3]}
+GET  /v1/killmails?after=0&limit=1000 JSON Lines: the whole archive in ID order, page by page;
+                                      X-Next-After is the after of the next page
+GET  /v1/days                         per UTC day: killmails stored, history import state
+GET  /v1/days/{YYYYMMDD}              JSON Lines: every killmail of a UTC day (by killmail_time)
+GET  /v1/feed?after=SEQ&wait=30s      JSON Lines: the R2Z2 live feed as stored here, one
+                                      {"sequence_id", "uploaded_at", "killmail"} per line,
+                                      without R2Z2's 24-hour limit; wait long-polls
+
+JSON Lines and batch answers are gzipped for clients that accept it.
+
+Try: /v1/killmails/100386926
+`)
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Write([]byte(b.String()))
+}

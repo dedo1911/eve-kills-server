@@ -1,0 +1,258 @@
+# eve-kills-server
+
+Mirrors every EVE Online killmail zKillboard has, from December 2007 on,
+and serves them over HTTP to the other services of the cluster. The source
+is zKillboard's R2Z2: the daily archives under `/history` and the live feed
+under `/ephemeral`, which the server follows a few seconds behind
+zKillboard.
+
+Inside the cluster it is a ClusterIP Service,
+`http://eve-kills-server.dedo1911.svc.cluster.local:8080`; the same API is
+public at `https://eve-kills.dedo1911.xyz` through the Cloudflare tunnel and
+the `public` Gateway. Every answer carries `Access-Control-Allow-Origin: *`.
+
+## What a killmail looks like
+
+A killmail is CCP's ESI killmail with zKillboard's metadata added as a last
+`zkb` field: the element of `https://zkillboard.com/api/killID/{id}/`
+without the array around it, and without names or other ESI lookups.
+
+```json
+{"attackers":[...],"killmail_id":140159417,"killmail_time":"2026-11-25T14:59:09Z",
+ "solar_system_id":30003502,"victim":{...},
+ "zkb":{"locationID":40222284,"hash":"e32eb2e5...","fittedValue":326269.17,
+        "droppedValue":60280.92,"destroyedValue":266001.17,"totalValue":326282.09,
+        "totalDroppableValue":121265.42,"points":1,"npc":true,"solo":false,"awox":false,
+        "labels":["tz:ru","cat:6","#:1","npc","loc:highsec","isk:under1b"],
+        "attackerCount":1,"href":"https://esi.evetech.net/killmails/140159417/e32eb2e5.../"}}
+```
+
+The `zkb` object is what R2Z2's live feed published, field for field. The
+archive is different: `history/raw/{day}.json` holds the ESI killmail only,
+and `history/{day}.json` its hash. A killmail the server first saw in the
+archive therefore has `"zkb": {"hash": "..."}` and nothing else, no values,
+labels or flags. That covers everything older than the day the server first
+started, minus the week of feed R2Z2 still had then (see "First start"). A
+handful of archived killmails (16 of 12,441 on 2026-11-19) have no entry in
+the hash index and get `"zkb": {}`.
+
+## API
+
+```
+GET  /                                   a short help in plain text
+GET  /v1/meta                            counts, newest feed sequence, ingest state
+GET  /v1/killmails/{id}                  one killmail
+GET  /api/killID/{id}/                   the same as zKillboard answers it: [killmail], [] if unknown
+GET  /v1/killmails/batch?ids=1,2,3       killmails by ID, as one object keyed by ID
+POST /v1/killmails/batch                 same, body {"ids": [1, 2, 3]}
+GET  /v1/killmails?after=0&limit=1000    JSON Lines: the whole archive in ID order, a page at a time
+GET  /v1/days                            per UTC day: killmails stored, history import state
+GET  /v1/days/{YYYYMMDD}                 JSON Lines: every killmail of a UTC day (by killmail_time)
+GET  /v1/feed?after=SEQ&limit=&wait=30s  JSON Lines: the live feed as stored here
+```
+
+- **By ID.** An unknown or badly written ID (`0123`) is a 404 with
+  `{"error": "..."}`. `/api/killID/{id}/` answers 200 with `[]` instead, as
+  zKillboard does, so a client of zKillboard can switch by changing the host.
+- **Batch.** Up to `MAX_BATCH` (1000) distinct IDs. The answer lists the
+  killmails found, in the order asked, and leaves the others out, so a Go
+  client can decode it into a `map[int64]Killmail`.
+- **Pages.** `/v1/killmails` returns up to `limit` (1 to 10,000) killmails
+  with an ID above `after`. While a page is full, `X-Next-After` holds the
+  `after` of the next one. Walking the whole archive is about 96,000 pages
+  of 1000.
+- **Days.** `/v1/days/{YYYYMMDD}` is one JSON Lines answer per day, up to
+  42,000 killmails and 100 MB of JSON on the busiest day so far.
+- **Feed.** `/v1/feed` is R2Z2's live feed kept for good: one line per file
+  of the feed, `{"sequence_id": N, "uploaded_at": unix, "killmail": {...}}`,
+  in sequence order, starting after `after`. A consumer keeps the last
+  `sequence_id` it handled and asks for the ones after it, with no 24-hour
+  limit, no six-second rule and no per-IP rate limit to share. With `wait`
+  (seconds or a duration, at most 60 s) an empty answer waits for the next
+  killmail instead of returning at once. `X-Last-Sequence` is the newest
+  sequence stored. zKillboard sends a killmail again under a new sequence
+  when it reprocesses it; the feed lists it at both, each time with the
+  newest copy. Only killmails that came through the live feed are on it, not
+  the archive.
+
+JSON Lines and batch answers are gzipped when the client accepts it, which
+Go's HTTP client does by default; a day shrinks about seven times.
+Killmails by ID and days carry `Cache-Control: max-age=300`, because a
+killmail zKillboard reprocesses changes.
+
+## How the data gets in
+
+Two loops run in the process, both against R2Z2. zKillboard's terms are a
+non-empty User-Agent, compression, at most 15 requests a second per IP
+(shared with zkillbot and anything else in the cluster that reads R2Z2),
+and at least six seconds before asking again for a sequence that answered
+404.
+
+**Live feed** ([internal/ingest/live.go](internal/ingest/live.go)). It
+fetches `ephemeral/{N}.json`, stores the killmail and moves to N+1, one
+request every 250 ms at most (`LIVE_INTERVAL`). A 404 past the feed's
+pointer (`sequence.json`, which trails the newest file by up to 51) is the
+head: wait six seconds and ask again. A killmail the feed sends again
+replaces the stored copy.
+
+The next sequence to fetch is written in the same batch as the killmail, so
+the cursor and the data never disagree. After a crash, a restart or an
+outage of zKillboard the loop resumes where it stopped. A 404 at or below
+the pointer means the file should exist: after a second 404 on it the loop
+tries the next ten. If one of them exists, the missing ones were a hole and
+are skipped. If none does, the feed expired past the cursor, and a binary
+search finds the oldest file R2Z2 still has. R2Z2 promises 24 hours of feed
+and kept about six days in November 2026, so only an outage longer than that
+loses killmails here, and the history import brings them back, without
+zKillboard's values. Both cases are logged and counted in
+`evekills_live_skipped_sequences_total`.
+
+**History import** ([internal/ingest/history.go](internal/ingest/history.go)).
+Every hour (`HISTORY_INTERVAL`) it reads `history/totals.json`, the number of
+killmails zKillboard has for each day, and imports every day before today
+whose count differs from the one recorded when the day was last imported,
+newest first. On the first start that is every day since 2007-12-05. Later
+it is the day just closed, which R2Z2 publishes around 06:30 UTC, plus the
+old days zKillboard received late killmails for. A day is two requests,
+`history/{day}.json` (ID to hash) and `history/raw/{day}.json` (ID to ESI
+killmail, streamed, never held whole), with `HISTORY_PAUSE` (1 s) between
+days. A killmail already stored, from the feed or an earlier import, is
+left alone. The day's state is written only after all its killmails are,
+so an interrupted day is imported again on the next pass, and the
+killmails it already stored are skipped. `/v1/days` shows the state.
+
+### First start
+
+On an empty database the live feed starts at the oldest file R2Z2 still has
+(`LIVE_START=oldest`), so the last week arrives with zKillboard's values.
+At 4 requests a second that backlog of about 100,000 files takes some
+seven hours. `LIVE_START=latest` starts at the head instead, and a number
+starts at that sequence.
+
+The history import meanwhile walks back to 2007: 6,930 days, about 30 GB
+downloaded, at about three seconds a day on the busy years. Expect six to
+seven hours. The server answers throughout, with whatever is in so far.
+
+## Storage
+
+The killmails are in a [Pebble](https://github.com/cockroachdb/pebble)
+database (CockroachDB's LSM storage engine, pure Go) under `DATA_DIR`. Its
+sstables are cut into 64 KiB blocks and compressed with zstd. Killmails
+sorted by ID are sorted by time, so a block holds about 25 killmails of the
+same minutes that share most of their JSON, and it compresses about eight
+times. A lookup by ID reads one block, decompresses it in well under a
+millisecond and keeps it in the block cache (`CACHE_BYTES`, 256 MiB).
+
+Keys ([internal/store/store.go](internal/store/store.go)), integers big-endian:
+
+```
+k <id:8>            the record: format byte, source byte (history or live), JSON
+d <day:4> <id:8>    day index (day = killmail_time as yyyymmdd), empty value
+s <seq:8>           live feed: <id:8> <uploaded_at:8>
+c <day:4>           killmails stored for the day
+h <day:4>           history import state of the day, JSON
+m r2z2-next         next R2Z2 sequence to fetch
+```
+
+### Size
+
+Measured on 878,000 real killmails (October and November 2026) after a full
+compaction, which is where nearly all the data sits in steady state: 263 MB
+of sstables, **about 300 bytes a killmail**. Older killmails are smaller
+(about 215 bytes in 2009). For the 96.4 million killmails of `totals.json`
+in November 2026:
+
+| | |
+|---|---|
+| whole archive, compacted | about 27 GB |
+| peak during the first import (compactions in flight) | about 35 GB |
+| WAL, fixed | about 250 MB |
+| growth | about 1.6 GB a year (5 to 6 million killmails) |
+
+The same killmails measured in other shapes, for comparison:
+
+| storage | per killmail | whole archive |
+|---|---|---|
+| JSON as served (raw) | 2.2 KB | 212 GB |
+| one file per killmail, 4 KiB blocks | 4.5 KB | 430 GB and 96 million inodes |
+| Postgres 18, `jsonb` with lz4 TOAST, primary key only | 1.1 KB | 110 GB per instance |
+| zstd per record, no dictionary | 520 B | 50 GB |
+| zstd per record, trained dictionary | 340 B | 33 GB |
+| Pebble, zstd on 64 KiB blocks | 300 B | 27 GB |
+
+Postgres stores most killmails uncompressed: TOAST only compresses values
+over 2 KB, and many killmails are smaller. A CNPG cluster also keeps three
+copies, and its backups a fourth.
+
+### Volume
+
+One process owns the database, so the Deployment has one replica and
+`strategy: Recreate`. A rollout is a few seconds without the API: opening
+the database reads Pebble's manifest and replays the last WAL, not the
+data (half a second for the test database above).
+
+The volume is a LINSTOR `nvme-pool` PVC (three replicas, thin). An LSM tree
+fsyncs, renames and locks files, which is what NFS does worst, so
+`quantum-nfs` is not used. Everything but the zkb values of the live feed
+can be downloaded again from R2Z2, so losing the volume costs a day of
+re-import and the values of the killmails seen live until then.
+
+## Configuration
+
+Every setting is a flag or an environment variable; the flag wins.
+
+| variable | default | |
+|---|---|---|
+| `LISTEN_ADDR` | `:8080` | API |
+| `ADMIN_ADDR` | `:9090` | `/healthz`, `/readyz`, `/metrics` (not in the Service) |
+| `DATA_DIR` | `/data/db` | database directory |
+| `CACHE_BYTES` | `256MiB` | Pebble block cache |
+| `R2Z2_URL` | `https://r2z2.zkillboard.com` | |
+| `USER_AGENT` | `eve-kills-server/<version> (+https://github.com/dedo1911/eve-kills-server)` | sent to R2Z2 |
+| `LIVE` | `true` | follow the live feed |
+| `LIVE_INTERVAL` | `250ms` | least time between two feed requests |
+| `LIVE_START` | `oldest` | first sequence on an empty database: `oldest`, `latest` or a number |
+| `HISTORY` | `true` | import the daily archives |
+| `HISTORY_INTERVAL` | `1h` | time between two reads of `totals.json` once nothing is left |
+| `HISTORY_PAUSE` | `1s` | wait between two days of an import |
+| `MAX_BATCH` | `1000` | IDs per batch request |
+| `LOG_LEVEL` | `info` | |
+| `SHUTDOWN_DELAY` | `2s` | wait after SIGTERM before stopping |
+| `GOMEMLIMIT` | 85% of the cgroup limit | |
+
+On SIGTERM the server fails `/readyz`, waits `SHUTDOWN_DELAY`, stops both
+loops, ends the long polls and drains requests for up to 15 s. Every write
+is synced, so a kill at any point loses nothing.
+
+## Metrics
+
+On `ADMIN_ADDR`, `/metrics`:
+
+- `evekills_requests_total{route,code}`, `evekills_request_duration_seconds{route}`,
+  `evekills_response_bytes_total{route}`, `evekills_client_requests_total{client}`
+  (the product name at the start of the User-Agent), `evekills_killmails_served_total`
+- `evekills_r2z2_requests_total{kind,code}` and `evekills_r2z2_request_duration_seconds{kind}`,
+  kind being `sequence`, `ephemeral`, `totals`, `hashes` or `raw`
+- `evekills_live_next_sequence`, `evekills_live_pointer_sequence`,
+  `evekills_live_last_upload_timestamp_seconds` (lag: `time() - ` this),
+  `evekills_live_killmails_total{result=new|updated}`,
+  `evekills_live_skipped_sequences_total{reason=hole|expired|invalid}`
+- `evekills_history_days_total{result=imported|missing|failed}`,
+  `evekills_history_killmails_total{result=new|known|invalid}`,
+  `evekills_history_pending_days`, `evekills_history_last_sync_timestamp_seconds`
+- `evekills_store_killmails`, `evekills_store_days`, `evekills_store_disk_bytes`,
+  `evekills_store_sstables`, `evekills_store_read_amplification`,
+  `evekills_store_compactions_total`, `evekills_store_block_cache_{hits,misses}_total`,
+  `evekills_store_block_cache_bytes`
+
+## Development
+
+```bash
+task test          # go vet and the unit tests, with -race
+task run           # run on data/db, following the feed from its head
+task build         # build the image locally
+task               # build and push :latest and :<commit> to git.dedo1911.xyz/vip/eve-kills-server
+```
+
+The image tag is the commit; put it in
+`clusters/ore/dedo1911/eve-kills-server.yaml` of the kube repo to deploy.

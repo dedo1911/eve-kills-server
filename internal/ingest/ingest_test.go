@@ -1,0 +1,318 @@
+package ingest
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/dedo1911/eve-kills-server/internal/killmail"
+	"github.com/dedo1911/eve-kills-server/internal/r2z2"
+	"github.com/dedo1911/eve-kills-server/internal/store"
+)
+
+var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
+
+func esi(id int64, at string) json.RawMessage {
+	return json.RawMessage(fmt.Sprintf(`{"attackers":[],"killmail_id":%d,"killmail_time":%q,"solar_system_id":30000142,"victim":{"ship_type_id":670}}`, id, at))
+}
+
+// fakeFeed is an R2Z2 live feed: files[seq] exists unless deleted.
+type fakeFeed struct {
+	mu       sync.Mutex
+	files    map[int64]*r2z2.Ephemeral
+	pointer  int64
+	requests []int64
+	onReq    func(seq int64)
+}
+
+func (f *fakeFeed) Sequence(ctx context.Context) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.pointer, nil
+}
+
+func (f *fakeFeed) Ephemeral(ctx context.Context, seq int64) (*r2z2.Ephemeral, error) {
+	f.mu.Lock()
+	f.requests = append(f.requests, seq)
+	e, ok := f.files[seq]
+	cb := f.onReq
+	f.mu.Unlock()
+	if cb != nil {
+		cb(seq)
+	}
+	if !ok {
+		return nil, r2z2.ErrNotFound
+	}
+	return e, nil
+}
+
+func (f *fakeFeed) add(seq, id int64) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.files[seq] = &r2z2.Ephemeral{
+		KillmailID: id, Hash: "h" + fmt.Sprint(id), ESI: esi(id, "2026-11-25T10:00:00Z"),
+		ZKB:        json.RawMessage(fmt.Sprintf(`{"hash":"h%d","totalValue":%d}`, id, seq)),
+		SequenceID: seq, UploadedAt: 1795600000 + seq,
+	}
+	f.pointer = max(f.pointer, seq)
+}
+
+func newStore(t *testing.T, dir string) *store.Store {
+	t.Helper()
+	s, err := store.Open(dir, store.Options{CacheBytes: 8 << 20, Logger: quiet})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func newLive(f Feed, s *store.Store, start string) *Live {
+	return &Live{Feed: f, Store: s, Log: quiet, Interval: time.Microsecond, Start: start, Lookback: 1000}
+}
+
+// runUntil runs l until cond holds, then stops it.
+func runUntil(t *testing.T, l *Live, cond func() bool) {
+	t.Helper()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- l.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !cond() {
+		if time.Now().After(deadline) {
+			cancel()
+			<-done
+			t.Fatal("timed out")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func cursor(t *testing.T, s *store.Store) int64 {
+	t.Helper()
+	n, ok, err := s.Cursor()
+	if err != nil || !ok {
+		t.Fatalf("cursor: %v %v", ok, err)
+	}
+	return n
+}
+
+func TestLiveStartsAtOldestAndResumes(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	// The feed kept 500..520; 0..499 expired.
+	for seq := int64(500); seq <= 520; seq++ {
+		f.add(seq, 1000+seq)
+	}
+	dir := t.TempDir()
+	s := newStore(t, dir)
+	l := newLive(f, s, "oldest")
+	l.IdleWait = 6 * time.Second
+	runUntil(t, l, func() bool { return s.Total() == 21 })
+	if got := cursor(t, s); got != 521 {
+		t.Fatalf("cursor %d, want 521", got)
+	}
+	rec, src, ok, _ := s.Get(1510)
+	if !ok || src != store.SourceLive || string(rec) != `{"attackers":[],"killmail_id":1510,"killmail_time":"2026-11-25T10:00:00Z","solar_system_id":30000142,"victim":{"ship_type_id":670},"zkb":{"hash":"h1510","totalValue":510}}` {
+		t.Fatalf("record: %s %v %v", rec, src, ok)
+	}
+	s.Close()
+
+	// Restart after zKillboard published more: it resumes at 521, without
+	// searching the feed again.
+	for seq := int64(521); seq <= 525; seq++ {
+		f.add(seq, 1000+seq)
+	}
+	f.requests = nil
+	s = newStore(t, dir)
+	defer s.Close()
+	l = newLive(f, s, "oldest")
+	runUntil(t, l, func() bool { return s.Total() == 26 })
+	if f.requests[0] != 521 {
+		t.Fatalf("first request after restart: %d", f.requests[0])
+	}
+}
+
+func TestLiveSkipsHoleAndExpiry(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	f.add(10, 1)
+	f.add(11, 2)
+	// 12 never existed; 13 does.
+	f.add(13, 3)
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	l := newLive(f, s, "10")
+	l.IdleWait = time.Millisecond
+	runUntil(t, l, func() bool { return s.Total() == 3 })
+	if got := cursor(t, s); got != 14 {
+		t.Fatalf("cursor %d after the hole, want 14", got)
+	}
+
+	// The feed expired past the cursor: 14..399 are gone, 400.. exist.
+	for seq := int64(400); seq <= 405; seq++ {
+		f.add(seq, 100+seq)
+	}
+	runUntil(t, l, func() bool { return s.Total() == 9 })
+	if got := cursor(t, s); got != 406 {
+		t.Fatalf("cursor %d after the expiry, want 406", got)
+	}
+}
+
+func TestLiveWaitsAtHead(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	f.add(5, 1)
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	l := newLive(f, s, "latest")
+	l.IdleWait = time.Millisecond
+	var mu sync.Mutex
+	asked6 := 0
+	f.onReq = func(seq int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		if seq == 6 {
+			asked6++
+		}
+		if seq > 6 {
+			t.Errorf("asked for %d past the head", seq)
+		}
+	}
+	runUntil(t, l, func() bool { mu.Lock(); defer mu.Unlock(); return asked6 >= 5 })
+	if got := cursor(t, s); got != 6 {
+		t.Fatalf("cursor %d, want 6", got)
+	}
+}
+
+func TestLiveReprocessedKillmail(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	f.add(1, 77)
+	f.add(2, 77) // the same killmail sent again
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	l := newLive(f, s, "1")
+	l.IdleWait = time.Millisecond
+	runUntil(t, l, func() bool { seq, _ := s.LastSequence(); return seq == 2 })
+	rec, _, _, _ := s.Get(77)
+	if s.Total() != 1 || !json.Valid(rec) || !strings.HasSuffix(string(rec), `"totalValue":2}}`) {
+		t.Fatalf("total %d, record %s", s.Total(), rec)
+	}
+}
+
+// fakeArchive is R2Z2's /history.
+type fakeArchive struct {
+	totals map[killmail.Day]int
+	raw    map[killmail.Day]map[int64]json.RawMessage
+	fail   map[killmail.Day]bool
+	reads  []killmail.Day
+}
+
+func (a *fakeArchive) Totals(ctx context.Context) (map[killmail.Day]int, error) { return a.totals, nil }
+
+func (a *fakeArchive) Hashes(ctx context.Context, day killmail.Day) (map[int64]string, error) {
+	raw, ok := a.raw[day]
+	if !ok {
+		return nil, r2z2.ErrNotFound
+	}
+	out := map[int64]string{}
+	for id := range raw {
+		out[id] = fmt.Sprintf("hash%d", id)
+	}
+	return out, nil
+}
+
+func (a *fakeArchive) Raw(ctx context.Context, day killmail.Day, fn func(int64, json.RawMessage) error) error {
+	a.reads = append(a.reads, day)
+	if a.fail[day] {
+		return fmt.Errorf("HTTP 502")
+	}
+	raw, ok := a.raw[day]
+	if !ok {
+		return r2z2.ErrNotFound
+	}
+	for id, e := range raw {
+		if err := fn(id, e); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func TestHistory(t *testing.T) {
+	a := &fakeArchive{
+		totals: map[killmail.Day]int{20261122: 2, 20261123: 1, 20261124: 1, 20261125: 5, 20070101: 1},
+		raw: map[killmail.Day]map[int64]json.RawMessage{
+			20261122: {1: esi(1, "2026-11-22T01:00:00Z"), 2: esi(2, "2026-11-22T02:00:00Z")},
+			20261123: {3: esi(3, "2026-11-23T01:00:00Z")},
+			20261124: {4: esi(4, "2026-11-24T01:00:00Z"), 5: json.RawMessage(`{"killmail_id":5}`)},
+		},
+		fail: map[killmail.Day]bool{},
+	}
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	// Killmail 3 came in from the live feed first, with zKillboard's values.
+	rec, _ := killmail.Build(esi(3, "2026-11-23T01:00:00Z"), []byte(`{"hash":"x","totalValue":9}`))
+	s.PutLive(store.Killmail{ID: 3, Day: 20261123, Record: rec}, 1, 1, 2)
+
+	h := &History{Archive: a, Store: s, Log: quiet, Now: func() time.Time { return time.Date(2026, 11, 25, 12, 0, 0, 0, time.UTC) }}
+	if err := h.Sync(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	// Today (20261125) is left for tomorrow; newest first.
+	if fmt.Sprint(a.reads) != "[20261124 20261123 20261122 20070101]" {
+		t.Fatalf("reads %v", a.reads)
+	}
+	if s.Total() != 4 {
+		t.Fatalf("total %d", s.Total())
+	}
+	got, src, _, _ := s.Get(1)
+	if src != store.SourceHistory || string(got) != `{"attackers":[],"killmail_id":1,"killmail_time":"2026-11-22T01:00:00Z","solar_system_id":30000142,"victim":{"ship_type_id":670},"zkb":{"hash":"hash1"}}` {
+		t.Fatalf("history record %s %v", got, src)
+	}
+	if got, src, _, _ := s.Get(3); src != store.SourceLive || string(got) != string(rec) {
+		t.Fatalf("live copy replaced: %s", got)
+	}
+	st, _, _ := s.DayState(20261124)
+	if st.ZkillTotal != 1 || st.Archived != 1 || st.Inserted != 1 {
+		t.Fatalf("day state %+v (the invalid killmail is not archived)", st)
+	}
+	if st, _, _ := s.DayState(20070101); !st.Missing {
+		t.Fatalf("missing day %+v", st)
+	}
+
+	// Nothing changed: nothing is read again.
+	a.reads = nil
+	if err := h.Sync(context.Background()); err != nil || len(a.reads) != 0 {
+		t.Fatalf("second pass read %v (%v)", a.reads, err)
+	}
+
+	// A late killmail for 20261122: only that day is imported again. A
+	// failing day stops the pass and is retried on the next.
+	a.totals[20261122] = 3
+	a.raw[20261122][6] = esi(6, "2026-11-22T03:00:00Z")
+	a.totals[20261121] = 1
+	a.raw[20261121] = map[int64]json.RawMessage{7: esi(7, "2026-11-21T03:00:00Z")}
+	a.fail[20261121] = true
+	a.reads = nil
+	if err := h.Sync(context.Background()); err == nil {
+		t.Fatal("no error from the failing day")
+	}
+	if fmt.Sprint(a.reads) != "[20261122 20261121]" || s.Count(20261122) != 3 {
+		t.Fatalf("reads %v, count %d", a.reads, s.Count(20261122))
+	}
+	a.fail[20261121] = false
+	a.reads = nil
+	if err := h.Sync(context.Background()); err != nil || fmt.Sprint(a.reads) != "[20261121]" {
+		t.Fatalf("retry read %v (%v)", a.reads, err)
+	}
+	if s.Total() != 6 {
+		t.Fatalf("total %d", s.Total())
+	}
+}
