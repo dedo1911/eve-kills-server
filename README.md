@@ -123,7 +123,11 @@ they are filled in when known.
   `killmail_update` per system with `preload: true`. Live killmails come
   one per `killmail_update`, for the subscribed systems, or with no system
   subscribed for the subscribed characters. Heartbeats on topic `phoenix`
-  get a reply; a socket silent for 60 s, pings included, is closed.
+  get a reply; a socket silent for 60 s, pings included, is closed. Refs
+  go back as the client sent them (Wanderer's library sends integers). On
+  shutdown a joined socket gets `phx_close` before the socket closes:
+  Wanderer's client reconnects on that within seconds, while it did not
+  notice the socket itself going away until its 15-minute silence check.
 - **Differences, on purpose.** wanderer-kills sent every live killmail
   twice on the WebSocket, dropped killmails published more than an hour
   after the kill, kept two days in memory and forgot them on restart. Here
