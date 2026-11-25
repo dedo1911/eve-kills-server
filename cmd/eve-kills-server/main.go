@@ -169,7 +169,11 @@ func run() error {
 			if t, ok, _ := st.HistorySynced(); ok {
 				historyState["last_finished_pass"] = t
 			}
-			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState}
+			indexState := map[string]any{"complete": st.IndexComplete()}
+			if ist, err := st.IndexState(); err == nil && !ist.Done {
+				indexState["backfill_after_killmail_id"] = ist.After
+			}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState}
 			if until := client.BlockedUntil(); !until.IsZero() {
 				out["r2z2_blocked_until"] = until.UTC()
 			}
@@ -285,6 +289,12 @@ func run() error {
 			}
 		})
 	}
+	ix := &ingest.Indexer{Store: st, Log: log.With("component", "index"), Metrics: im}
+	wg.Go(func() {
+		if err := ix.Run(ingestCtx); err != nil {
+			errc <- fmt.Errorf("index backfill: %w", err)
+		}
+	})
 	if *history {
 		h := &ingest.History{
 			Archive: client, Store: st, Log: log.With("component", "history"),

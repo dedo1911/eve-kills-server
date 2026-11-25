@@ -28,6 +28,10 @@ type Metrics struct {
 	zkillDays         prometheus.Gauge
 	daysImported      prometheus.Gauge
 	oldestImported    prometheus.Gauge
+	indexDone         prometheus.Gauge
+	indexAfter        prometheus.Gauge
+	indexTarget       prometheus.Gauge
+	indexKillmails    prometheus.Counter
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -107,12 +111,29 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_history_oldest_imported_day_timestamp_seconds",
 			Help: "Midnight UTC of the oldest day imported: the import runs newest first, so this is how far back it has got.",
 		}),
+		indexDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_index_complete",
+			Help: "1 once every stored killmail is in the participant index (characters, corporations, alliances).",
+		}),
+		indexAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_index_backfill_after_killmail_id",
+			Help: "The last killmail ID the index backfill has indexed; it walks the stored killmails in ID order.",
+		}),
+		indexTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_index_backfill_target_killmail_id",
+			Help: "The highest killmail ID stored when the index backfill started: where it ends.",
+		}),
+		indexKillmails: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_index_backfill_killmails_total",
+			Help: "Killmails the index backfill has indexed.",
+		}),
 	}
 	if reg != nil {
 		reg.MustRegister(m.requests, m.reqTime, m.liveNext, m.livePointer, m.liveKillmails, m.liveSkipped,
 			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync,
 			m.backfillNext, m.backfillKillmails, m.blocked,
-			m.zkillKillmails, m.zkillDays, m.daysImported, m.oldestImported)
+			m.zkillKillmails, m.zkillDays, m.daysImported, m.oldestImported,
+			m.indexDone, m.indexAfter, m.indexTarget, m.indexKillmails)
 	}
 	return m
 }

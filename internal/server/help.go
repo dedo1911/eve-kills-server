@@ -28,6 +28,18 @@ GET  /v1/days/{YYYYMMDD}              JSON Lines: every killmail of a UTC day (b
 GET  /v1/feed?after=SEQ&wait=30s      JSON Lines: the R2Z2 live feed as stored here, one
                                       {"sequence_id", "uploaded_at", "killmail"} per line,
                                       without R2Z2's 24-hour limit; wait long-polls
+GET  /v1/characters/{id}/killmails    JSON Lines: a character's killmails, newest first;
+                                      type=all|kills|losses, from/to=YYYYMMDD,
+                                      before=<killmail_id> from X-Next-Before, limit
+GET  /v1/corporations/{id}/killmails  the same for a corporation
+GET  /v1/alliances/{id}/killmails     the same for an alliance
+GET  /v1/characters/{id}/stats        kills and losses, from/to=YYYYMMDD
+GET  /v1/characters/stats?ids=1,2     the same for up to 100 IDs, each and in total
+POST /v1/characters/stats             same, body {"ids": [1, 2], "from": "YYYYMMDD", "to": "YYYYMMDD"}
+                                      (also under /v1/corporations and /v1/alliances)
+                                      X-Complete, or "complete", is false until the
+                                      archive is fully imported and indexed
+GET  /healthz                         ok while the server runs
 GET  /ephemeral/sequence.json         R2Z2-compatible: the newest sequence stored
 GET  /ephemeral/{seq}.json            R2Z2-compatible: one file of the feed, as R2Z2 serves it,
                                       so an R2Z2 client moves over by changing its base URL

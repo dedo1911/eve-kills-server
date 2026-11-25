@@ -51,7 +51,14 @@ GET  /v1/days/{YYYYMMDD}                 JSON Lines: every killmail of a UTC day
 GET  /v1/feed?after=SEQ&limit=&wait=30s  JSON Lines: the live feed as stored here
 GET  /ephemeral/sequence.json            R2Z2-compatible: the newest sequence stored
 GET  /ephemeral/{seq}.json               R2Z2-compatible: one file of the feed
+GET  /v1/characters/{id}/killmails       JSON Lines: a character's kills and losses, newest first
+GET  /v1/characters/{id}/stats           how many kills and losses
+GET  /v1/characters/stats?ids=1,2,3      the same for up to 100 characters, each and in total
+POST /v1/characters/stats                same, body {"ids": [...], "from": "YYYYMMDD", "to": "YYYYMMDD"}
+GET  /healthz                            ok while the server runs
 ```
+
+The last four also answer under `/v1/corporations/` and `/v1/alliances/`.
 
 - **By ID.** An unknown or badly written ID (`0123`) is a 404 with
   `{"error": "..."}`. `/api/killID/{id}/` answers 200 with `[]` instead, as
@@ -81,6 +88,23 @@ GET  /ephemeral/{seq}.json               R2Z2-compatible: one file of the feed
   "hash", "esi", "zkb", "sequence_id", "uploaded_at"}`, 404 for a sequence
   not stored. A client written for R2Z2 moves over by changing its base URL,
   and gets files that never expire and no per-IP limit.
+- **Characters, corporations, alliances.** `/v1/characters/{id}/killmails`
+  lists the killmails the character was on, newest first by day, then by
+  ID. A kill is a killmail with the character among the attackers, a loss
+  one with it as the victim; `type=kills`, `type=losses` or `type=all` (the
+  default) picks. `from` and `to` (`YYYYMMDD`, both included) bound the day,
+  `limit` works as above, and while a page is full `X-Next-Before` holds the
+  last killmail ID, to pass as `before` for the next page. A corporation or
+  an alliance counts for every member on the killmail, so an awox (a member
+  killing another) is both a kill and a loss, listed once.
+  `/stats` counts kills and losses over the same `from` and `to`. The batch
+  form takes up to 100 IDs and adds a `total` where a killmail with several
+  of them counts once, which is what a family of alts wants. Until the
+  archive is fully imported and indexed, `X-Complete` (or `complete` in the
+  stats) is `false` and the answers can miss older killmails. NPCs and
+  factions are not indexed.
+- **Health.** `/healthz` answers `ok` on this port too, for checks through
+  the Service or the public route; the kubelet asks `ADMIN_ADDR`.
 
 JSON Lines and batch answers are gzipped when the client accepts it, which
 Go's HTTP client does by default; a day shrinks about seven times.
@@ -230,6 +254,13 @@ and the backfill takes the week before it. `LIVE_START=oldest` makes the
 live feed start at the oldest file instead, with no backfill, and a number
 starts at that sequence.
 
+The participant index (see Storage) is written with each killmail. A
+database filled by a version without it is indexed by a backfill that walks
+the stored killmails in ID order, keeps its position in the database and
+reads only the disk: about 50,000 killmails a second, so the whole archive
+takes in the order of an hour on one core. `evekills_index_complete` turns
+1 when it is done.
+
 The history import walks back to 2007: 6,930 days, about 30 GB downloaded,
 at about three seconds a day on the busy years. Expect seven to eight hours.
 The backfill shares the request budget with it, so its 100,000 files take
@@ -258,7 +289,19 @@ m r2z2-next         next R2Z2 sequence to fetch
 m r2z2-backfill     backfill cursor and end
 m history-synced    last finished pass of the history import
 n <id:8>            name cache of the compatible API, JSON
+i <kind:1> <entity:4> <role:1> <day:4> <id:8>
+                    participant index, empty value: kind is character,
+                    corporation or alliance, role kill (attacker) or loss (victim)
+m index             index layout version, done flag and backfill position
 ```
+
+Under one entity and role the index keys sort by day and then by ID, so a
+period is one range and the newest killmails are at its end. A list or a
+count over several roles or entities merges the ranges in that order. The
+victim and the attackers of a killmail never change, so a newer copy of a
+killmail writes the same keys and the index never removes any. A new
+`indexVersion` in the code drops the index at the next start and builds it
+again.
 
 ### Size
 
@@ -274,6 +317,13 @@ in November 2026:
 | peak during the first import (compactions in flight) | about 35 GB |
 | WAL, fixed | about 250 MB |
 | growth | about 1.6 GB a year (5 to 6 million killmails) |
+| participant index | at most about 6 GB |
+
+The index was measured on two days (10 June 2025 and 18 November 2026,
+28,000 killmails): 4 to 6 characters a killmail, 50 bytes a killmail for
+the characters and 63 with corporations and alliances, against 318 for the
+records. That is an upper bound: over the whole archive the keys of one
+entity sit closer together and compress better.
 
 The same killmails measured in other shapes, for comparison:
 
@@ -324,7 +374,7 @@ Every setting is a flag or an environment variable; the flag wins.
 | variable | default | |
 |---|---|---|
 | `LISTEN_ADDR` | `:8080` | API |
-| `ADMIN_ADDR` | `:9090` | `/healthz`, `/readyz`, `/metrics` (not in the Service) |
+| `ADMIN_ADDR` | `:9090` | `/healthz`, `/readyz`, `/metrics` (not in the Service; `/healthz` is on `LISTEN_ADDR` too) |
 | `DATA_DIR` | `/data/db` | database directory |
 | `CACHE_BYTES` | `256MiB` | Pebble block cache |
 | `R2Z2_URL` | `https://r2z2.zkillboard.com` | |
@@ -379,6 +429,9 @@ On `ADMIN_ADDR`, `/metrics`:
 - `evekills_history_zkill_killmails`, `evekills_history_zkill_days`,
   `evekills_history_days_imported`, `evekills_history_oldest_imported_day_timestamp_seconds`:
   the archive's coverage
+- `evekills_index_complete`, `evekills_index_backfill_after_killmail_id`,
+  `evekills_index_backfill_target_killmail_id`, `evekills_index_backfill_killmails_total`:
+  the backfill of the participant index
 - `evekills_compat_connections{kind=sse|v1|v2}`, `evekills_compat_killmails_sent_total{kind}`,
   `evekills_compat_preloads_total`, `evekills_compat_dropped_subscribers_total`,
   `evekills_compat_frames_total{event}`, `evekills_compat_killmail_lookups_total{result}`

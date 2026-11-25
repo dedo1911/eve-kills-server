@@ -71,6 +71,32 @@ func Inspect(esi []byte) (Info, error) {
 	return Info{ID: k.ID, Time: k.Time, Day: DayOf(k.Time)}, nil
 }
 
+// Party is a character with its corporation and alliance, as the victim or
+// one attacker of a killmail. A zero ID is absent: NPCs have no character,
+// structures no character, many corporations no alliance.
+type Party struct {
+	Character   int64 `json:"character_id"`
+	Corporation int64 `json:"corporation_id"`
+	Alliance    int64 `json:"alliance_id"`
+}
+
+// Parties are who was on a killmail, and when.
+type Parties struct {
+	Time      time.Time `json:"killmail_time"`
+	Victim    Party     `json:"victim"`
+	Attackers []Party   `json:"attackers"`
+}
+
+// ReadParties reads the time, the victim and the attackers of an ESI
+// killmail or a stored record.
+func ReadParties(rec []byte) (Parties, error) {
+	var p Parties
+	if err := json.Unmarshal(rec, &p); err != nil {
+		return Parties{}, fmt.Errorf("killmail: %w", err)
+	}
+	return p, nil
+}
+
 // HashZKB is the zkb object of a killmail known only from R2Z2's history
 // archive, which carries the ESI killmail and its hash but none of
 // zKillboard's values, labels or flags. An empty hash gives {}.

@@ -15,6 +15,8 @@
 //	m r2z2-backfill     backfill of the feed published before the first start: <next:8> <end:8>
 //	m history-synced    last finished pass of the history import: <unix:8>
 //	n <id:8>            name cache of the compatibility layer, JSON
+//	i ...               who was on each killmail, see index.go
+//	m index             how far the index backfill has got
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -107,7 +109,8 @@ type Options struct {
 
 // Store is the killmail database.
 type Store struct {
-	db *pebble.DB
+	db  *pebble.DB
+	log *slog.Logger
 
 	// mu serializes writers: the live feed and the history import both
 	// check whether a killmail exists before writing it, and keep the
@@ -123,6 +126,8 @@ type Store struct {
 
 	changedMu sync.Mutex
 	changed   chan struct{}
+
+	indexDone atomic.Bool
 }
 
 // Open opens or creates the database in dir.
@@ -155,8 +160,12 @@ func Open(dir string, o Options) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("store: %w", err)
 	}
-	s := &Store{db: db, counts: map[killmail.Day]int64{}, changed: make(chan struct{})}
+	s := &Store{db: db, log: o.Logger, counts: map[killmail.Day]int64{}, changed: make(chan struct{})}
 	if err := s.load(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openIndex(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -262,6 +271,7 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 	if written {
 		b.Set(killmailKey(km.ID), encodeRecord(SourceLive, km.Record), nil)
 		b.Set(dayKey(km.Day, km.ID), nil, nil)
+		s.index(b, km)
 	}
 	var feed [16]byte
 	binary.BigEndian.PutUint64(feed[:8], uint64(km.ID))
@@ -396,6 +406,7 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 		}
 		b.Set(killmailKey(km.ID), encodeRecord(SourceHistory, km.Record), nil)
 		b.Set(dayKey(km.Day, km.ID), nil, nil)
+		s.index(b, km)
 		delta[km.Day]++
 		inserted++
 	}

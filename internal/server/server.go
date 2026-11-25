@@ -84,6 +84,13 @@ func New(o Options) *Server {
 	s.handle("GET /ephemeral/{file}", "r2z2_ephemeral", s.ephemeral)
 	s.handle("GET /api/killID/{id}/{$}", "zkill_killid", s.zkillKillID)
 	s.handle("GET /api/killID/{id}", "zkill_killid", s.zkillKillID)
+	s.entityRoutes()
+	// For checks from outside the pod (the kubelet uses ADMIN_ADDR).
+	s.handle("GET /healthz", "healthz", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Write([]byte("ok\n"))
+	})
 	s.handle("/", "other", func(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "not found")
 	})
@@ -108,7 +115,7 @@ func (s *Server) handle(pattern, route string, h http.HandlerFunc) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Access-Control-Allow-Origin", "*")
-	h.Set("Access-Control-Expose-Headers", "X-Next-After, X-Last-Sequence")
+	h.Set("Access-Control-Expose-Headers", "X-Next-After, X-Next-Before, X-Last-Sequence, X-Complete")
 	if r.Method == http.MethodOptions {
 		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST")
 		h.Set("Access-Control-Allow-Headers", "Content-Type")

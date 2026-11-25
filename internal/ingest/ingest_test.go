@@ -407,3 +407,31 @@ func TestHistory(t *testing.T) {
 		t.Fatalf("total %d", s.Total())
 	}
 }
+
+func TestIndexer(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	var kms []store.Killmail
+	for i := int64(1); i <= 5; i++ {
+		raw := json.RawMessage(fmt.Sprintf(`{"attackers":[{"character_id":7}],"killmail_id":%d,"killmail_time":"2026-11-24T10:00:00Z","victim":{"character_id":%d}}`, i, 100+i))
+		rec, _ := killmail.Build(raw, []byte(`{}`))
+		kms = append(kms, store.Killmail{ID: i, Day: 20261124, Record: rec})
+	}
+	s.PutHistory(kms)
+	m := NewMetrics(nil)
+	x := &Indexer{Store: s, Log: quiet, Batch: 2, Metrics: m}
+	if err := x.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !s.IndexComplete() {
+		t.Fatal("not complete")
+	}
+	per, _, err := s.CountIndex(store.IndexQuery{Kind: store.Character, IDs: []int64{7}})
+	if err != nil || per[7].Kills != 5 {
+		t.Fatalf("counts: %v %v", per, err)
+	}
+	// Done: the next start does nothing.
+	if err := x.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+}

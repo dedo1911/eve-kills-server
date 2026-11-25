@@ -169,10 +169,15 @@ stat(20, 4, "Days to import", "Days whose count in totals.json differs from the 
      f"max({m('evekills_history_pending_days')})", "short", 0,
      [{"color": OK, "value": None}, {"color": WARN, "value": 3}, {"color": BAD, "value": 100}])
 y[0] += 4
-gauge(0, 12, "Archive indexed by replica", "Killmails stored over zKillboard's total, per replica.",
+gauge(0, 8, "Archive indexed by replica", "Killmails stored over zKillboard's total, per replica.",
       f"{m('evekills_store_killmails')} / on (pod) {m('evekills_history_zkill_killmails')}")
-gauge(12, 12, "Days imported by replica", "Days imported over the days in totals.json, per replica.",
+gauge(8, 8, "Days imported by replica", "Days imported over the days in totals.json, per replica.",
       f"{m('evekills_history_days_imported')} / on (pod) {m('evekills_history_zkill_days')}")
+gauge(16, 8, "Participant index by replica", "How far the backfill of the character, corporation and "
+      "alliance index has got, by killmail ID, per replica. Killmails stored since the index exists are "
+      "indexed as they come; at 100% the lists and counts cover every stored killmail.",
+      f"({m('evekills_index_complete')} == 1) or on (pod) clamp_max({m('evekills_index_backfill_after_killmail_id')}"
+      f" / on (pod) {m('evekills_index_backfill_target_killmail_id')}, 1)")
 y[0] += 4
 ts(0, 12, "Killmails stored", "Per replica, with zKillboard's total for reference.",
    [target(f"sum by (pod) ({m('evekills_store_killmails')})", "{{pod}}"),
