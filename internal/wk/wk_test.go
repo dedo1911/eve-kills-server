@@ -300,6 +300,26 @@ func TestPhoenixV2(t *testing.T) {
 	}
 }
 
+// phoenix_gen_socket_client, Wanderer's library, sends integer refs; they
+// come back as integers.
+func TestPhoenixIntegerRefs(t *testing.T) {
+	ts, _, _ := setup(t)
+	c := ws(t, ts, "2.0.0")
+	c.WriteJSON([]any{1, 1, "killmails:lobby", "phx_join", map[string]any{"systems": []int{30000142}}})
+	r := read(t, c)
+	if r[0] != 1.0 || r[1] != 1.0 || r[3] != "phx_reply" || r[4].(map[string]any)["status"] != "ok" {
+		t.Fatalf("join reply %v", r)
+	}
+	pre := read(t, c)
+	if pre[0] != 1.0 || pre[1] != nil || pre[3] != "killmail_update" {
+		t.Fatalf("preload %v", pre)
+	}
+	c.WriteJSON([]any{1, 2, "killmails:lobby", "subscribe_systems", map[string]any{"systems": []int{30000144}}})
+	if r := read(t, c); r[1] != 2.0 || r[4].(map[string]any)["status"] != "ok" {
+		t.Fatalf("subscribe reply %v", r)
+	}
+}
+
 func TestPhoenixV1(t *testing.T) {
 	ts, st, _ := setup(t)
 	c := ws(t, ts, "1.0.0")

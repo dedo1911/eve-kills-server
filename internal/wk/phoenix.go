@@ -30,14 +30,26 @@ const (
 	maxCharacters = 50_000
 )
 
-// message is one Phoenix frame.
+// message is one Phoenix frame. The refs are whatever JSON the client
+// sent (strings from phoenix.js and WebSockex, integers from
+// phoenix_gen_socket_client) and go back verbatim, as Phoenix does.
 type message struct {
-	JoinRef *string
-	Ref     *string
+	JoinRef json.RawMessage
+	Ref     json.RawMessage
 	Topic   string
 	Event   string
 	Payload json.RawMessage
 }
+
+// rawRef keeps a ref as sent; a missing one is null.
+func rawRef(r json.RawMessage) json.RawMessage {
+	if len(r) == 0 {
+		return json.RawMessage("null")
+	}
+	return r
+}
+
+func isNull(r json.RawMessage) bool { return len(r) == 0 || string(r) == "null" }
 
 func decode(b []byte, v2 bool) (message, error) {
 	var m message
@@ -46,12 +58,7 @@ func decode(b []byte, v2 bool) (message, error) {
 		if err := json.Unmarshal(b, &arr); err != nil || len(arr) != 5 {
 			return m, errors.New("not a V2 frame")
 		}
-		if err := json.Unmarshal(arr[0], &m.JoinRef); err != nil {
-			return m, err
-		}
-		if err := json.Unmarshal(arr[1], &m.Ref); err != nil {
-			return m, err
-		}
+		m.JoinRef, m.Ref = arr[0], arr[1]
 		if err := json.Unmarshal(arr[2], &m.Topic); err != nil {
 			return m, err
 		}
@@ -65,8 +72,8 @@ func decode(b []byte, v2 bool) (message, error) {
 		Topic   string          `json:"topic"`
 		Event   string          `json:"event"`
 		Payload json.RawMessage `json:"payload"`
-		Ref     *string         `json:"ref"`
-		JoinRef *string         `json:"join_ref"`
+		Ref     json.RawMessage `json:"ref"`
+		JoinRef json.RawMessage `json:"join_ref"`
 	}
 	if err := json.Unmarshal(b, &o); err != nil {
 		return m, err
@@ -79,15 +86,15 @@ func encode(m message, v2 bool) []byte {
 		m.Payload = json.RawMessage("{}")
 	}
 	if v2 {
-		b, _ := json.Marshal([]any{m.JoinRef, m.Ref, m.Topic, m.Event, m.Payload})
+		b, _ := json.Marshal([]any{rawRef(m.JoinRef), rawRef(m.Ref), m.Topic, m.Event, m.Payload})
 		return b
 	}
 	b, _ := json.Marshal(struct {
-		Ref     *string         `json:"ref"`
+		Ref     json.RawMessage `json:"ref"`
 		Event   string          `json:"event"`
 		Payload json.RawMessage `json:"payload"`
 		Topic   string          `json:"topic"`
-	}{m.Ref, m.Event, m.Payload, m.Topic})
+	}{rawRef(m.Ref), m.Event, m.Payload, m.Topic})
 	return b
 }
 
@@ -110,7 +117,7 @@ type conn struct {
 
 	mu         sync.Mutex
 	joined     bool
-	joinRef    *string
+	joinRef    json.RawMessage
 	subID      string
 	systems    map[int64]bool
 	characters map[int64]bool
@@ -180,11 +187,20 @@ func (c *conn) readLoop() {
 		c.ws.SetReadDeadline(time.Now().Add(idleTimeout))
 		m, err := decode(b, c.v2)
 		if err != nil {
+			c.s.Metrics.frames.WithLabelValues("invalid").Inc()
+			c.s.Log.Warn("compat: unreadable Phoenix frame", "v2", c.v2, "err", err, "frame", truncate(b, 200))
 			continue
 		}
 		c.s.Metrics.frames.WithLabelValues(eventLabel(m.Event)).Inc()
 		c.handle(m)
 	}
+}
+
+func truncate(b []byte, n int) string {
+	if len(b) > n {
+		return string(b[:n]) + "..."
+	}
+	return string(b)
 }
 
 func eventLabel(e string) string {
@@ -403,7 +419,7 @@ func (c *conn) join(m message) {
 			c.mu.Lock()
 			c.joined = true
 			c.joinRef = m.JoinRef
-			if c.joinRef == nil {
+			if isNull(c.joinRef) {
 				c.joinRef = m.Ref
 			}
 			c.subID = newID()
