@@ -97,6 +97,13 @@ func TestShapeAddsCorporationNames(t *testing.T) {
 
 // setup runs a store, a hub and the compat server.
 func setup(t *testing.T) (*httptest.Server, *store.Store, *Hub) {
+	ts, st, hub, _ := setupStoppable(t)
+	return ts, st, hub
+}
+
+// setupStoppable also returns the function that stops the hub, as a
+// shutdown does.
+func setupStoppable(t *testing.T) (*httptest.Server, *store.Store, *Hub, context.CancelFunc) {
 	t.Helper()
 	st, err := store.Open(t.TempDir(), store.Options{CacheBytes: 8 << 20, Logger: quiet})
 	if err != nil {
@@ -121,7 +128,7 @@ func setup(t *testing.T) (*httptest.Server, *store.Store, *Hub) {
 		}
 		time.Sleep(10 * time.Millisecond)
 	}
-	return ts, st, hub
+	return ts, st, hub, cancel
 }
 
 var seq int64 = 100
@@ -353,6 +360,27 @@ func TestPhoenixIntegerRefs(t *testing.T) {
 	c.WriteJSON([]any{1, 2, "killmails:lobby", "subscribe_systems", map[string]any{"systems": []int{30000144}}})
 	if r := read(t, c); r[1] != 2.0 || r[4].(map[string]any)["status"] != "ok" {
 		t.Fatalf("subscribe reply %v", r)
+	}
+}
+
+// On shutdown a joined channel gets phx_close before the socket closes,
+// so Wanderer's client reconnects at once.
+func TestPhoenixCloseOnShutdown(t *testing.T) {
+	ts, _, _, stop := setupStoppable(t)
+	c := ws(t, ts, "2.0.0")
+	c.WriteJSON([]any{7, 7, "killmails:lobby", "phx_join", map[string]any{"systems": []int{30002187}}})
+	if r := read(t, c); r[3] != "phx_reply" || r[1] != 7.0 {
+		t.Fatalf("join reply %v", r)
+	}
+	stop()
+	for {
+		f := read(t, c)
+		if f[3] == "phx_close" {
+			if f[0] != 7.0 || f[1] != 7.0 || f[2] != "killmails:lobby" {
+				t.Fatalf("phx_close %v", f)
+			}
+			return
+		}
 	}
 }
 

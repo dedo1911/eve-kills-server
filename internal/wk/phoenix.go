@@ -217,8 +217,20 @@ func (c *conn) writeLoop(cancel context.CancelFunc) {
 	for {
 		select {
 		case <-c.ctx.Done():
-			// Shutdown or a dropped subscriber: closing the socket ends the
-			// read loop.
+			// Shutdown or a dropped subscriber. A joined channel is closed
+			// first with phx_close, as Phoenix closes a channel that ends:
+			// Wanderer's client reacts to that at once (handle_channel_closed,
+			// then a reconnect), while it may not notice the socket going
+			// away until its 15-minute silence check. Closing the socket
+			// then ends the read loop.
+			c.mu.Lock()
+			joined, joinRef := c.joined, c.joinRef
+			c.mu.Unlock()
+			if joined {
+				c.ws.SetWriteDeadline(time.Now().Add(time.Second))
+				c.ws.WriteMessage(websocket.TextMessage,
+					encode(message{JoinRef: joinRef, Ref: joinRef, Topic: lobby, Event: "phx_close"}, c.v2))
+			}
 			c.ws.WriteControl(websocket.CloseMessage,
 				websocket.FormatCloseMessage(websocket.CloseGoingAway, ""), time.Now().Add(time.Second))
 			c.ws.Close()
@@ -249,9 +261,9 @@ func (c *conn) liveLoop(sub *Sub, cancel context.CancelFunc) {
 		case <-c.ctx.Done():
 			return
 		case <-sub.Done():
-			// Dropped by the hub for falling behind: close, the client
-			// reconnects and gets a preload.
-			c.ws.Close()
+			// Dropped by the hub for falling behind, or the hub stopped:
+			// the write loop closes the channel and the socket, and the
+			// client reconnects and gets a preload.
 			cancel()
 			return
 		case k := <-sub.C:
