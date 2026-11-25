@@ -247,8 +247,34 @@ func read(t *testing.T, c *websocket.Conn) []any {
 	return v
 }
 
+// readReply reads frames until the phx_reply to ref, skipping the
+// killmail_update frames a live killmail may slip in between.
+func readReply(t *testing.T, c *websocket.Conn, ref string) []any {
+	t.Helper()
+	for {
+		f := read(t, c)
+		if f[3] == "phx_reply" && f[1] == ref {
+			return f
+		}
+		if f[3] != "killmail_update" {
+			t.Fatalf("unexpected frame %v", f)
+		}
+	}
+}
+
+// readPreload reads frames until a preload killmail_update.
+func readPreload(t *testing.T, c *websocket.Conn) []any {
+	t.Helper()
+	for {
+		f := read(t, c)
+		if f[3] == "killmail_update" && f[4].(map[string]any)["preload"] == true {
+			return f
+		}
+	}
+}
+
 func TestPhoenixV2(t *testing.T) {
-	ts, st, _ := setup(t)
+	ts, st, hub := setup(t)
 	c := ws(t, ts, "2.0.0")
 	// Wanderer: join with its systems, join_ref equal to ref.
 	c.WriteJSON([]any{"3", "3", "killmails:lobby", "phx_join", map[string]any{"systems": []int{30000142, 30002187}, "client_identifier": "wanderer_app"}})
@@ -279,23 +305,33 @@ func TestPhoenixV2(t *testing.T) {
 	}
 	// subscribe_systems: reply, then a preload of the new system.
 	put(t, st, 2003, 30000144, time.Now().Add(-2*time.Hour), 22)
+	// Let the hub pass 2003 on before subscribing, or the socket may get it
+	// live as well as in the preload, and the frames below come out of
+	// order.
+	deadline := time.Now().Add(5 * time.Second)
+	for len(hub.recent.newest(30000144, 5)) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("2003 not indexed")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
 	c.WriteJSON([]any{"3", "4", "killmails:lobby", "subscribe_systems", map[string]any{"systems": []int{30000144}}})
-	r := read(t, c)
-	if r[1] != "4" || r[3] != "phx_reply" || r[4].(map[string]any)["status"] != "ok" {
+	r := readReply(t, c, "4")
+	if r[4].(map[string]any)["status"] != "ok" {
 		t.Fatalf("subscribe reply %v", r)
 	}
-	pre = read(t, c)
+	pre = readPreload(t, c)
 	if pre[4].(map[string]any)["system_id"] != 3.0000144e+07 {
 		t.Fatalf("preload of the new system %v", pre)
 	}
 	// An invalid system fails the request.
 	c.WriteJSON([]any{"3", "5", "killmails:lobby", "subscribe_systems", map[string]any{"systems": []any{"x"}}})
-	if r := read(t, c); r[4].(map[string]any)["status"] != "error" {
+	if r := readReply(t, c, "5"); r[4].(map[string]any)["status"] != "error" {
 		t.Fatalf("bad system %v", r)
 	}
 	// Heartbeat.
 	c.WriteJSON([]any{nil, "6", "phoenix", "heartbeat", map[string]any{}})
-	if r := read(t, c); r[1] != "6" || r[2] != "phoenix" || r[4].(map[string]any)["status"] != "ok" {
+	if r := readReply(t, c, "6"); r[2] != "phoenix" || r[4].(map[string]any)["status"] != "ok" {
 		t.Fatalf("heartbeat %v", r)
 	}
 }
