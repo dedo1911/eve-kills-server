@@ -257,9 +257,10 @@ starts at that sequence.
 The participant index (see Storage) is written with each killmail. A
 database filled by a version without it is indexed by a backfill that walks
 the stored killmails in ID order, keeps its position in the database and
-reads only the disk: about 50,000 killmails a second, so the whole archive
-takes in the order of an hour on one core. `evekills_index_complete` turns
-1 when it is done.
+reads only the disk. Its first run on ore, with the history import going on
+and the pod at its 2-CPU limit, indexed 27 million killmails in 15 to 18
+minutes (25,000 to 30,000 a second); the whole archive would take about an
+hour. `evekills_index_complete` turns 1 when it is done.
 
 The history import walks back to 2007: 6,930 days, about 30 GB downloaded,
 at about three seconds a day on the busy years. Expect seven to eight hours.
