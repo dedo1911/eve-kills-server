@@ -28,6 +28,9 @@ GET  /v1/days/{YYYYMMDD}              JSON Lines: every killmail of a UTC day (b
 GET  /v1/feed?after=SEQ&wait=30s      JSON Lines: the R2Z2 live feed as stored here, one
                                       {"sequence_id", "uploaded_at", "killmail"} per line,
                                       without R2Z2's 24-hour limit; wait long-polls
+GET  /ephemeral/sequence.json         R2Z2-compatible: the newest sequence stored
+GET  /ephemeral/{seq}.json            R2Z2-compatible: one file of the feed, as R2Z2 serves it,
+                                      so an R2Z2 client moves over by changing its base URL
 
 JSON Lines and batch answers are gzipped for clients that accept it.
 

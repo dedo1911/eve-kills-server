@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"golang.org/x/time/rate"
 )
 
 func server(t *testing.T) *httptest.Server {
@@ -29,6 +31,9 @@ func server(t *testing.T) *httptest.Server {
 	mux.HandleFunc("/ephemeral/6.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Retry-After", "30")
 		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	mux.HandleFunc("/ephemeral/8.json", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
 	})
 	mux.HandleFunc("/ephemeral/7.json", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/html")
@@ -55,6 +60,37 @@ func server(t *testing.T) *httptest.Server {
 	return srv
 }
 
+func TestLimiter(t *testing.T) {
+	srv := server(t)
+	c := &Client{BaseURL: srv.URL, UserAgent: "test/1", Limiter: rate.NewLimiter(20, 1)}
+	start := time.Now()
+	for range 5 {
+		if _, err := c.Sequence(context.Background()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 20 a second, burst 1: the fifth request goes out 200 ms after the first.
+	if took := time.Since(start); took < 190*time.Millisecond {
+		t.Fatalf("5 requests in %v", took)
+	}
+}
+
+func TestBlockFor(t *testing.T) {
+	srv := server(t)
+	c := &Client{BaseURL: srv.URL, UserAgent: "test/1", BlockFor: 100 * time.Millisecond}
+	// 403 without Retry-After: the client holds requests for BlockFor.
+	if _, err := c.Ephemeral(context.Background(), 8); err == nil {
+		t.Fatal("no error on 403")
+	}
+	start := time.Now()
+	if _, err := c.Sequence(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took < 90*time.Millisecond {
+		t.Fatalf("not held after a 403: %v", took)
+	}
+}
+
 func TestClient(t *testing.T) {
 	srv := server(t)
 	var kinds []string
@@ -78,6 +114,18 @@ func TestClient(t *testing.T) {
 	if _, err := c.Ephemeral(ctx, 6); !errors.As(err, &se) || se.Status != 429 || se.RetryAfter.Seconds() != 30 {
 		t.Fatalf("429: %v", err)
 	}
+	// Every request now waits out the Retry-After.
+	if until := time.Until(c.BlockedUntil()); until < 29*time.Second || until > 30*time.Second {
+		t.Fatalf("blocked for %v", until)
+	}
+	short, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+	if _, err := c.Sequence(short); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("request while blocked: %v", err)
+	}
+	cancel()
+	c.mu.Lock()
+	c.blockedUntil = time.Time{}
+	c.mu.Unlock()
 	if _, err := c.Ephemeral(ctx, 7); err == nil || !strings.Contains(err.Error(), "content type") {
 		t.Fatalf("HTML answer: %v", err)
 	}

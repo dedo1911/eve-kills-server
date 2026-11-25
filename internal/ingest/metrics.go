@@ -10,17 +10,20 @@ import (
 // Metrics are the ingest counters. NewMetrics(nil) makes unregistered ones,
 // for tests.
 type Metrics struct {
-	requests         *prometheus.CounterVec
-	reqTime          *prometheus.HistogramVec
-	liveNext         prometheus.Gauge
-	livePointer      prometheus.Gauge
-	liveKillmails    *prometheus.CounterVec
-	liveSkipped      *prometheus.CounterVec
-	liveUploaded     prometheus.Gauge
-	historyDays      *prometheus.CounterVec
-	historyKillmails *prometheus.CounterVec
-	historyPending   prometheus.Gauge
-	historyLastSync  prometheus.Gauge
+	requests          *prometheus.CounterVec
+	reqTime           *prometheus.HistogramVec
+	liveNext          prometheus.Gauge
+	livePointer       prometheus.Gauge
+	liveKillmails     *prometheus.CounterVec
+	liveSkipped       *prometheus.CounterVec
+	liveUploaded      prometheus.Gauge
+	historyDays       *prometheus.CounterVec
+	historyKillmails  *prometheus.CounterVec
+	historyPending    prometheus.Gauge
+	historyLastSync   prometheus.Gauge
+	backfillNext      prometheus.Gauge
+	backfillKillmails *prometheus.CounterVec
+	blocked           prometheus.Gauge
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -50,7 +53,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}, []string{"result"}),
 		liveSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "evekills_live_skipped_sequences_total",
-			Help: "Sequences the live feed moved past without a killmail: hole (missing while later ones exist), expired (gone from R2Z2 before being read), invalid (not a killmail).",
+			Help: "Sequences the live feed or its backfill moved past without a killmail: hole (missing while later ones exist), expired (gone from R2Z2 before being read), invalid (not a killmail).",
 		}, []string{"reason"}),
 		liveUploaded: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "evekills_live_last_upload_timestamp_seconds",
@@ -72,10 +75,23 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_history_last_sync_timestamp_seconds",
 			Help: "When the history import last finished a pass with nothing left to import.",
 		}),
+		backfillNext: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_backfill_next_sequence",
+			Help: "The next sequence the backfill of the feed published before the first start will fetch.",
+		}),
+		backfillKillmails: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_backfill_killmails_total",
+			Help: "Killmails read by the backfill: stored, or kept (the live feed's copy was newer).",
+		}, []string{"result"}),
+		blocked: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_r2z2_blocked",
+			Help: "1 while every request to R2Z2 is held after a 403 or 429.",
+		}),
 	}
 	if reg != nil {
 		reg.MustRegister(m.requests, m.reqTime, m.liveNext, m.livePointer, m.liveKillmails, m.liveSkipped,
-			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync)
+			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync,
+			m.backfillNext, m.backfillKillmails, m.blocked)
 	}
 	return m
 }
@@ -84,4 +100,9 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 func (m *Metrics) ObserveRequest(kind string, status int, took time.Duration) {
 	m.requests.WithLabelValues(kind, strconv.Itoa(status)).Inc()
 	m.reqTime.WithLabelValues(kind).Observe(took.Seconds())
+	if status == 403 || status == 429 {
+		m.blocked.Set(1)
+	} else if status != 0 {
+		m.blocked.Set(0)
+	}
 }

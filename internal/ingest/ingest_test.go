@@ -73,7 +73,7 @@ func newStore(t *testing.T, dir string) *store.Store {
 }
 
 func newLive(f Feed, s *store.Store, start string) *Live {
-	return &Live{Feed: f, Store: s, Log: quiet, Interval: time.Microsecond, Start: start, Lookback: 1000}
+	return &Live{Feed: f, Store: s, Log: quiet, Start: start, Lookback: 1000}
 }
 
 // runUntil runs l until cond holds, then stops it.
@@ -206,6 +206,93 @@ func TestLiveReprocessedKillmail(t *testing.T) {
 	}
 }
 
+func TestBackfill(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	// R2Z2 still has 500..520 when the server first starts.
+	for seq := int64(500); seq <= 520; seq++ {
+		f.add(seq, 1000+seq)
+	}
+	// 510 was sent again at 521, the head when the server first starts:
+	// the live copy wins over the backfill's.
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	l := newLive(f, s, "latest")
+	l.IdleWait = time.Millisecond
+	f.add(521, 1510)
+	runUntil(t, l, func() bool { seq, _ := s.LastSequence(); return seq == 521 })
+	// Live started at the head, 521; Backfill gets what came before.
+	if next, end, ok, _ := s.Backfill(); !ok || next != 0 || end != 521 {
+		t.Fatalf("backfill range %d..%d %v", next, end, ok)
+	}
+
+	b := &Backfill{Feed: f, Store: s, Log: quiet, Lookback: 1000, Poll: time.Millisecond}
+	if err := b.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if next, end, _, _ := s.Backfill(); next != 521 || end != 521 {
+		t.Fatalf("backfill cursor %d..%d", next, end)
+	}
+	if s.Total() != 21 {
+		t.Fatalf("total %d", s.Total())
+	}
+	rec, _, _, _ := s.Get(1510)
+	if !strings.HasSuffix(string(rec), `"totalValue":521}}`) {
+		t.Fatalf("backfill replaced the live copy: %s", rec)
+	}
+	var seqs []int64
+	s.ScanFeed(0, 100, func(e store.FeedEntry) error { seqs = append(seqs, e.Sequence); return nil })
+	if len(seqs) != 22 || seqs[0] != 500 || seqs[21] != 521 {
+		t.Fatalf("feed %v", seqs)
+	}
+	// Done: a second run does nothing.
+	f.requests = nil
+	if err := b.Run(context.Background()); err != nil || len(f.requests) != 0 {
+		t.Fatalf("second run asked %v (%v)", f.requests, err)
+	}
+}
+
+func TestBackfillSkipsExpired(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	for seq := int64(100); seq <= 200; seq++ {
+		f.add(seq, seq)
+	}
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	s.SetBackfill(100, 201)
+	s.SetCursor(201)
+	// Files expired while the backfill was down: 100..149 are gone.
+	for seq := int64(100); seq < 150; seq++ {
+		delete(f.files, seq)
+	}
+	b := &Backfill{Feed: f, Store: s, Log: quiet, Lookback: 1000}
+	if err := b.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if s.Total() != 51 {
+		t.Fatalf("total %d, want 51 (150..200)", s.Total())
+	}
+	if len(f.requests) > 51+expiredRun+10 {
+		t.Fatalf("%d requests for 51 files", len(f.requests))
+	}
+}
+
+func TestBackfillWithoutRange(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	s.SetCursor(5) // started with LIVE_START=oldest: no backfill, ever
+	b := &Backfill{Feed: &fakeFeed{}, Store: s, Log: quiet, Poll: time.Hour}
+	done := make(chan error)
+	go func() { done <- b.Run(context.Background()) }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("waits for a range that never comes")
+	}
+}
+
 // fakeArchive is R2Z2's /history.
 type fakeArchive struct {
 	totals map[killmail.Day]int
@@ -285,6 +372,10 @@ func TestHistory(t *testing.T) {
 	}
 	if st, _, _ := s.DayState(20070101); !st.Missing {
 		t.Fatalf("missing day %+v", st)
+	}
+
+	if _, ok, _ := s.HistorySynced(); !ok {
+		t.Fatal("finished pass not recorded")
 	}
 
 	// Nothing changed: nothing is read again.

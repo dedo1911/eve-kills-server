@@ -1,6 +1,7 @@
 package killmail
 
 import (
+	"bytes"
 	"encoding/json"
 	"testing"
 	"time"
@@ -92,5 +93,22 @@ func TestDay(t *testing.T) {
 	}
 	if got := DayOf(time.Date(2026, 11, 24, 23, 59, 59, 0, time.FixedZone("x", -3600))); got != 20261125 {
 		t.Fatalf("DayOf uses UTC: got %v", got)
+	}
+}
+
+func TestSplit(t *testing.T) {
+	zkb := `{"locationID":0,"hash":"33490a1a","labels":["npc"]}`
+	rec, err := Build([]byte(esi), []byte(zkb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotESI, gotZKB, err := Split(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var want bytes.Buffer
+	json.Compact(&want, []byte(esi))
+	if string(gotESI) != want.String() || string(gotZKB) != zkb {
+		t.Fatalf("esi %s\nzkb %s", gotESI, gotZKB)
 	}
 }

@@ -56,6 +56,20 @@ func (e *Env) Bool(name string, def bool) bool {
 	return b
 }
 
+// Float returns the variable as a float64 or def.
+func (e *Env) Float(name string, def float64) float64 {
+	v, ok := os.LookupEnv(name)
+	if !ok {
+		return def
+	}
+	f, err := strconv.ParseFloat(v, 64)
+	if err != nil {
+		e.fail(name, v, err)
+		return def
+	}
+	return f
+}
+
 // Duration returns the variable as a time.Duration ("10s", "1h") or def.
 func (e *Env) Duration(name string, def time.Duration) time.Duration {
 	v, ok := os.LookupEnv(name)

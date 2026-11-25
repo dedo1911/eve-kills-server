@@ -137,7 +137,11 @@ func (h *History) Sync(ctx context.Context) error {
 		}
 		h.Metrics.historyPending.Set(float64(len(pending) - i - 1))
 	}
-	h.Metrics.historyLastSync.Set(float64(h.Now().Unix()))
+	now := h.Now()
+	if err := h.Store.SetHistorySynced(now); err != nil {
+		return storeError{err}
+	}
+	h.Metrics.historyLastSync.Set(float64(now.Unix()))
 	return nil
 }
 

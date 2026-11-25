@@ -212,3 +212,21 @@ func TestMetaAndIndex(t *testing.T) {
 		t.Fatalf("unknown path: %d", resp.StatusCode)
 	}
 }
+
+func TestEphemeral(t *testing.T) {
+	ts, _ := setup(t)
+	resp, body := get(t, ts.URL+"/ephemeral/sequence.json")
+	if resp.StatusCode != 200 || body != `{"sequence":5000}`+"\n" {
+		t.Fatalf("sequence.json: %d %q", resp.StatusCode, body)
+	}
+	resp, body = get(t, ts.URL+"/ephemeral/5000.json")
+	want := `{"killmail_id":103,"hash":"d","esi":{"killmail_id":103,"killmail_time":"2026-11-24T05:00:00Z","victim":{}},"zkb":{"hash":"d","totalValue":1.5},"sequence_id":5000,"uploaded_at":1795622350}` + "\n"
+	if resp.StatusCode != 200 || body != want {
+		t.Fatalf("5000.json: %d %s", resp.StatusCode, body)
+	}
+	for _, path := range []string{"/ephemeral/5001.json", "/ephemeral/05000.json", "/ephemeral/5000", "/ephemeral/x.json"} {
+		if resp, _ := get(t, ts.URL+path); resp.StatusCode != 404 {
+			t.Errorf("%s: %d", path, resp.StatusCode)
+		}
+	}
+}

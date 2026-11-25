@@ -12,6 +12,8 @@
 //	c <day:4>           killmails stored for the day: <count:8>
 //	h <day:4>           history import state of the day, JSON
 //	m r2z2-next         next R2Z2 sequence to fetch: <seq:8>
+//	m r2z2-backfill     backfill of the feed published before the first start: <next:8> <end:8>
+//	m history-synced    last finished pass of the history import: <unix:8>
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -68,7 +70,11 @@ const (
 	prefixDayState = 'h'
 )
 
-var keyCursor = []byte("m r2z2-next")
+var (
+	keyCursor        = []byte("m r2z2-next")
+	keyBackfill      = []byte("m r2z2-backfill")
+	keyHistorySynced = []byte("m history-synced")
+)
 
 // Killmail is a record ready to store.
 type Killmail struct {
@@ -228,28 +234,46 @@ func (s *Store) exists(id int64) (bool, error) {
 // killmail stored without the cursor past it, or the other way round.
 // inserted is false when the killmail was already stored.
 func (s *Store) PutLive(km Killmail, seq, uploadedAt, next int64) (inserted bool, err error) {
+	inserted, _, err = s.putFeed(km, seq, uploadedAt, keyCursor, u64(uint64(next)), false)
+	return inserted, err
+}
+
+// PutBackfill stores a killmail read from the part of the R2Z2 feed that
+// was already published when the live feed first started (see
+// SetBackfill), with the backfill cursor. A copy the live feed stored is
+// newer and stays; a copy from the archive is replaced, since it lacks
+// zKillboard's values. replaced is false when the stored copy stayed.
+func (s *Store) PutBackfill(km Killmail, seq, uploadedAt, next, end int64) (replaced bool, err error) {
+	_, replaced, err = s.putFeed(km, seq, uploadedAt, keyBackfill, backfillValue(next, end), true)
+	return replaced, err
+}
+
+func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []byte, keepLive bool) (inserted, written bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	known, err := s.exists(km.ID)
+	src, known, err := s.source(km.ID)
 	if err != nil {
-		return false, err
+		return false, false, err
 	}
+	written = !(keepLive && known && src == SourceLive)
 	b := s.db.NewBatch()
 	defer b.Close()
-	b.Set(killmailKey(km.ID), encodeRecord(SourceLive, km.Record), nil)
-	b.Set(dayKey(km.Day, km.ID), nil, nil)
+	if written {
+		b.Set(killmailKey(km.ID), encodeRecord(SourceLive, km.Record), nil)
+		b.Set(dayKey(km.Day, km.ID), nil, nil)
+	}
 	var feed [16]byte
 	binary.BigEndian.PutUint64(feed[:8], uint64(km.ID))
 	binary.BigEndian.PutUint64(feed[8:], uint64(uploadedAt))
 	b.Set(feedKey(seq), feed[:], nil)
-	b.Set(keyCursor, u64(uint64(next)), nil)
+	b.Set(cursorKey, cursor, nil)
 	delta := map[killmail.Day]int64{}
 	if !known {
 		delta[km.Day] = 1
 		s.setCounts(b, delta)
 	}
 	if err := b.Commit(pebble.Sync); err != nil {
-		return false, err
+		return false, false, err
 	}
 	s.applyCounts(delta)
 	if seq > s.lastSeq.Load() {
@@ -257,7 +281,99 @@ func (s *Store) PutLive(km Killmail, seq, uploadedAt, next int64) (inserted bool
 		s.lastUploaded.Store(uploadedAt)
 	}
 	s.notify()
-	return !known, nil
+	return !known, written, nil
+}
+
+// source returns where the stored copy of a killmail came from.
+func (s *Store) source(id int64) (Source, bool, error) {
+	v, closer, err := s.db.Get(killmailKey(id))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	defer closer.Close()
+	_, src, err := decodeRecord(v)
+	if err != nil {
+		return 0, false, fmt.Errorf("killmail %d: %w", id, err)
+	}
+	return src, true, nil
+}
+
+// Backfill returns the backfill range: the sequences from next to end
+// (excluded) that R2Z2 had already published when the live feed first
+// started at end. next is 0 until the oldest of them is known. ok is
+// false when no backfill was ever set.
+func (s *Store) Backfill() (next, end int64, ok bool, err error) {
+	v, closer, err := s.db.Get(keyBackfill)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return 0, 0, false, nil
+	}
+	if err != nil {
+		return 0, 0, false, err
+	}
+	defer closer.Close()
+	if len(v) != 16 {
+		return 0, 0, false, errors.New("store: bad backfill cursor")
+	}
+	return int64(binary.BigEndian.Uint64(v[:8])), int64(binary.BigEndian.Uint64(v[8:])), true, nil
+}
+
+// SetBackfill moves the backfill cursor without storing a killmail.
+func (s *Store) SetBackfill(next, end int64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.db.Set(keyBackfill, backfillValue(next, end), pebble.Sync)
+}
+
+func backfillValue(next, end int64) []byte {
+	v := make([]byte, 16)
+	binary.BigEndian.PutUint64(v[:8], uint64(next))
+	binary.BigEndian.PutUint64(v[8:], uint64(end))
+	return v
+}
+
+// FeedEntry returns the feed entry of a sequence, without its record.
+func (s *Store) FeedEntry(seq int64) (e FeedEntry, ok bool, err error) {
+	v, closer, err := s.db.Get(feedKey(seq))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return FeedEntry{}, false, nil
+	}
+	if err != nil {
+		return FeedEntry{}, false, err
+	}
+	defer closer.Close()
+	if len(v) != 16 {
+		return FeedEntry{}, false, errors.New("store: bad feed entry")
+	}
+	return FeedEntry{
+		Sequence:   seq,
+		ID:         int64(binary.BigEndian.Uint64(v[:8])),
+		UploadedAt: int64(binary.BigEndian.Uint64(v[8:])),
+	}, true, nil
+}
+
+// HistorySynced returns when the history import last finished a pass with
+// nothing left to import; ok is false if it never did.
+func (s *Store) HistorySynced() (t time.Time, ok bool, err error) {
+	v, closer, err := s.db.Get(keyHistorySynced)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	defer closer.Close()
+	if len(v) != 8 {
+		return time.Time{}, false, errors.New("store: bad history mark")
+	}
+	return time.Unix(int64(binary.BigEndian.Uint64(v)), 0).UTC(), true, nil
+}
+
+// SetHistorySynced records a finished pass of the history import.
+func (s *Store) SetHistorySynced(t time.Time) error {
+	return s.db.Set(keyHistorySynced, u64(uint64(t.Unix())), pebble.Sync)
 }
 
 // PutHistory stores killmails from R2Z2's history archive that are not

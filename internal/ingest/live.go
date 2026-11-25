@@ -1,6 +1,10 @@
 // Package ingest fills the store from R2Z2: Live follows the feed of new
-// killmails, History imports the daily archives and fills what the feed
+// killmails, Backfill reads the part of the feed published before the
+// first start, History imports the daily archives and fills what the feed
 // missed.
+//
+// None of them paces its requests: the R2Z2 client's limiter holds every
+// request of the process to one budget (see r2z2.Client.Limiter).
 package ingest
 
 import (
@@ -16,7 +20,7 @@ import (
 	"github.com/dedo1911/eve-kills-server/internal/store"
 )
 
-// Feed is the part of the R2Z2 client Live uses.
+// Feed is the part of the R2Z2 client Live and Backfill use.
 type Feed interface {
 	Sequence(ctx context.Context) (int64, error)
 	Ephemeral(ctx context.Context, seq int64) (*r2z2.Ephemeral, error)
@@ -32,24 +36,19 @@ type Live struct {
 	Feed  Feed
 	Store *store.Store
 	Log   *slog.Logger
-	// Interval is the least time between two requests. It sets the
-	// catch-up speed; zKillboard allows 15 a second per IP, shared with
-	// everything else in the cluster that reads R2Z2.
-	Interval time.Duration
 	// IdleWait is the wait after a 404 at the head of the feed. zKillboard
 	// asks for at least six seconds.
 	IdleWait time.Duration
 	// MaxBackoff caps the wait after errors.
 	MaxBackoff time.Duration
-	// Start is where a store without a cursor starts: "oldest" (the oldest
-	// file R2Z2 still has, to get zKillboard's values for the last days),
-	// "latest" or a sequence number.
+	// Start is where a store without a cursor starts: "latest" (the head of
+	// the feed, recording the files already published for Backfill),
+	// "oldest" (the oldest file R2Z2 still has) or a sequence number.
 	Start string
 	// Lookback bounds the search for the oldest file, in sequences.
 	Lookback int64
 	Metrics  *Metrics
 
-	last time.Time
 	// misses counts consecutive 404s on the same sequence below the
 	// pointer.
 	misses int
@@ -63,10 +62,11 @@ const holeProbe = 10
 // is fetched again before it is skipped.
 const maxPayloadErrors = 3
 
+// defaultLookback bounds the search for the oldest file: R2Z2 keeps about
+// 100,000 a week.
+const defaultLookback = 3_000_000
+
 func (l *Live) defaults() {
-	if l.Interval <= 0 {
-		l.Interval = 250 * time.Millisecond
-	}
 	if l.IdleWait <= 0 {
 		l.IdleWait = 6 * time.Second
 	}
@@ -74,7 +74,10 @@ func (l *Live) defaults() {
 		l.MaxBackoff = 2 * time.Minute
 	}
 	if l.Lookback <= 0 {
-		l.Lookback = 3_000_000
+		l.Lookback = defaultLookback
+	}
+	if l.Start == "" {
+		l.Start = "latest"
 	}
 	if l.Log == nil {
 		l.Log = slog.Default()
@@ -96,20 +99,15 @@ func (l *Live) Run(ctx context.Context) error {
 	failures, payloadErrors := 0, 0
 	for ctx.Err() == nil {
 		l.Metrics.liveNext.Set(float64(next))
-		if !l.pace(ctx) {
-			break
-		}
 		e, err := l.Feed.Ephemeral(ctx, next)
 		switch {
 		case err == nil:
 			failures = 0
 			l.misses = 0
-			stored, err := l.save(e, next)
-			if err != nil {
-				return err
-			}
-			if !stored {
+			km, perr := fromEphemeral(e)
+			if perr != nil {
 				payloadErrors++
+				l.Log.Warn("invalid killmail in the live feed", "sequence", next, "err", perr)
 				if payloadErrors < maxPayloadErrors {
 					continue
 				}
@@ -118,8 +116,24 @@ func (l *Live) Run(ctx context.Context) error {
 				if err := l.Store.SetCursor(next + 1); err != nil {
 					return err
 				}
+				payloadErrors = 0
+				next++
+				continue
 			}
 			payloadErrors = 0
+			inserted, err := l.Store.PutLive(km, next, e.UploadedAt, next+1)
+			if err != nil {
+				return fmt.Errorf("store: %w", err)
+			}
+			result := "updated"
+			if inserted {
+				result = "new"
+			}
+			l.Metrics.liveKillmails.WithLabelValues(result).Inc()
+			if e.UploadedAt > 0 {
+				l.Metrics.liveUploaded.Set(float64(e.UploadedAt))
+			}
+			l.Log.Debug("killmail", "sequence", next, "killmail_id", km.ID, "result", result)
 			next++
 		case errors.Is(err, r2z2.ErrNotFound):
 			failures = 0
@@ -132,11 +146,7 @@ func (l *Live) Run(ctx context.Context) error {
 		case ctx.Err() != nil:
 		default:
 			failures++
-			wait := backoff(failures, l.IdleWait, l.MaxBackoff)
-			var se *r2z2.StatusError
-			if errors.As(err, &se) && se.RetryAfter > wait {
-				wait = se.RetryAfter
-			}
+			wait := retryWait(err, failures, l.IdleWait, l.MaxBackoff)
 			l.Log.Warn("live feed", "sequence", next, "err", err, "retry_in", wait.String())
 			sleep(ctx, wait)
 		}
@@ -144,42 +154,24 @@ func (l *Live) Run(ctx context.Context) error {
 	return nil
 }
 
-// save stores one file of the feed. stored is false when the file is not a
-// valid killmail; err is set only when the store fails.
-func (l *Live) save(e *r2z2.Ephemeral, seq int64) (stored bool, err error) {
+// fromEphemeral checks a file of the feed and builds its record.
+func fromEphemeral(e *r2z2.Ephemeral) (store.Killmail, error) {
 	info, err := killmail.Inspect(e.ESI)
-	if err == nil && e.KillmailID != info.ID {
-		err = fmt.Errorf("killmail_id %d, esi.killmail_id %d", e.KillmailID, info.ID)
-	}
-	var rec []byte
-	if err == nil {
-		zkb := []byte(e.ZKB)
-		if len(zkb) == 0 || string(zkb) == "null" {
-			zkb = killmail.HashZKB(e.Hash)
-		}
-		rec, err = killmail.Build(e.ESI, zkb)
-	}
 	if err != nil {
-		l.Log.Warn("invalid killmail in the live feed", "sequence", seq, "err", err)
-		return false, nil
+		return store.Killmail{}, err
 	}
-	if e.SequenceID != 0 && e.SequenceID != seq {
-		l.Log.Warn("sequence_id differs from the file name", "sequence", seq, "sequence_id", e.SequenceID)
+	if e.KillmailID != info.ID {
+		return store.Killmail{}, fmt.Errorf("killmail_id %d, esi.killmail_id %d", e.KillmailID, info.ID)
 	}
-	inserted, err := l.Store.PutLive(store.Killmail{ID: info.ID, Day: info.Day, Record: rec}, seq, e.UploadedAt, seq+1)
+	zkb := []byte(e.ZKB)
+	if len(zkb) == 0 || string(zkb) == "null" {
+		zkb = killmail.HashZKB(e.Hash)
+	}
+	rec, err := killmail.Build(e.ESI, zkb)
 	if err != nil {
-		return false, fmt.Errorf("store: %w", err)
+		return store.Killmail{}, err
 	}
-	result := "updated"
-	if inserted {
-		result = "new"
-	}
-	l.Metrics.liveKillmails.WithLabelValues(result).Inc()
-	if e.UploadedAt > 0 {
-		l.Metrics.liveUploaded.Set(float64(e.UploadedAt))
-	}
-	l.Log.Debug("killmail", "sequence", seq, "killmail_id", info.ID, "result", result)
-	return true, nil
+	return store.Killmail{ID: info.ID, Day: info.Day, Record: rec}, nil
 }
 
 // notFound decides what a 404 on next means. Past the pointer it is the
@@ -203,9 +195,6 @@ func (l *Live) notFound(ctx context.Context, next int64) (int64, time.Duration, 
 	}
 	l.misses = 0
 	for i := int64(1); i <= holeProbe; i++ {
-		if !l.pace(ctx) {
-			return next, 0, nil
-		}
 		_, err := l.Feed.Ephemeral(ctx, next+i)
 		if err == nil {
 			l.Log.Warn("skipping missing sequences", "from", next, "to", next+i-1)
@@ -216,7 +205,7 @@ func (l *Live) notFound(ctx context.Context, next int64) (int64, time.Duration, 
 			return next, l.IdleWait, nil
 		}
 	}
-	oldest, err := l.oldest(ctx, next+holeProbe, head)
+	oldest, err := findOldest(ctx, l.Feed, next+holeProbe, head)
 	if err != nil {
 		l.Log.Warn("live feed: looking for the oldest file", "err", err)
 		return next, l.IdleWait, nil
@@ -240,9 +229,15 @@ func (l *Live) start(ctx context.Context) (int64, error) {
 		next, err = l.initial(ctx)
 		if err == nil {
 			l.Log.Info("live feed: first start", "start", l.Start, "sequence", next)
+			if l.Start == "latest" {
+				// Backfill reads what R2Z2 already published, oldest first.
+				if err := l.Store.SetBackfill(0, next); err != nil {
+					return 0, err
+				}
+			}
 			return next, l.Store.SetCursor(next)
 		}
-		wait := backoff(failures, l.IdleWait, l.MaxBackoff)
+		wait := retryWait(err, failures, l.IdleWait, l.MaxBackoff)
 		l.Log.Warn("live feed: finding the first sequence", "err", err, "retry_in", wait.String())
 		sleep(ctx, wait)
 	}
@@ -251,11 +246,11 @@ func (l *Live) start(ctx context.Context) (int64, error) {
 
 func (l *Live) initial(ctx context.Context) (int64, error) {
 	switch l.Start {
-	case "", "oldest", "latest":
+	case "oldest", "latest":
 	default:
 		n, err := strconv.ParseInt(l.Start, 10, 64)
 		if err != nil || n <= 0 {
-			return 0, fmt.Errorf("start %q: want oldest, latest or a sequence", l.Start)
+			return 0, fmt.Errorf("start %q: want latest, oldest or a sequence", l.Start)
 		}
 		return n, nil
 	}
@@ -266,18 +261,15 @@ func (l *Live) initial(ctx context.Context) (int64, error) {
 	if l.Start == "latest" {
 		return head, nil
 	}
-	return l.oldest(ctx, max(head-l.Lookback, 0), head)
+	return findOldest(ctx, l.Feed, max(head-l.Lookback, 0), head)
 }
 
-// oldest finds the oldest file R2Z2 still has between lo (assumed gone)
-// and hi (assumed present) with a binary search: about 20 requests.
-func (l *Live) oldest(ctx context.Context, lo, hi int64) (int64, error) {
+// findOldest finds the oldest file R2Z2 still has between lo (assumed
+// gone) and hi (assumed present) with a binary search: about 20 requests.
+func findOldest(ctx context.Context, feed Feed, lo, hi int64) (int64, error) {
 	for hi-lo > 1 {
 		mid := lo + (hi-lo)/2
-		if !l.pace(ctx) {
-			return 0, ctx.Err()
-		}
-		_, err := l.Feed.Ephemeral(ctx, mid)
+		_, err := feed.Ephemeral(ctx, mid)
 		switch {
 		case err == nil:
 			hi = mid
@@ -288,18 +280,6 @@ func (l *Live) oldest(ctx context.Context, lo, hi int64) (int64, error) {
 		}
 	}
 	return hi, nil
-}
-
-// pace waits until Interval has passed since the previous request. It
-// returns false when ctx is done.
-func (l *Live) pace(ctx context.Context) bool {
-	if wait := time.Until(l.last.Add(l.Interval)); wait > 0 {
-		if !sleep(ctx, wait) {
-			return false
-		}
-	}
-	l.last = time.Now()
-	return ctx.Err() == nil
 }
 
 // sleep waits d or until ctx is done, reporting whether the wait ended
@@ -325,4 +305,15 @@ func backoff(failures int, base, limit time.Duration) time.Duration {
 		d *= 2
 	}
 	return min(d, limit)
+}
+
+// retryWait is the wait after a failed request: the backoff, or longer
+// when R2Z2 asked for it.
+func retryWait(err error, failures int, base, limit time.Duration) time.Duration {
+	wait := backoff(failures, base, limit)
+	var se *r2z2.StatusError
+	if errors.As(err, &se) && se.RetryAfter > wait {
+		wait = se.RetryAfter
+	}
+	return wait
 }

@@ -49,6 +49,8 @@ GET  /v1/killmails?after=0&limit=1000    JSON Lines: the whole archive in ID ord
 GET  /v1/days                            per UTC day: killmails stored, history import state
 GET  /v1/days/{YYYYMMDD}                 JSON Lines: every killmail of a UTC day (by killmail_time)
 GET  /v1/feed?after=SEQ&limit=&wait=30s  JSON Lines: the live feed as stored here
+GET  /ephemeral/sequence.json            R2Z2-compatible: the newest sequence stored
+GET  /ephemeral/{seq}.json               R2Z2-compatible: one file of the feed
 ```
 
 - **By ID.** An unknown or badly written ID (`0123`) is a 404 with
@@ -72,8 +74,13 @@ GET  /v1/feed?after=SEQ&limit=&wait=30s  JSON Lines: the live feed as stored her
   killmail instead of returning at once. `X-Last-Sequence` is the newest
   sequence stored. zKillboard sends a killmail again under a new sequence
   when it reprocesses it; the feed lists it at both, each time with the
-  newest copy. Only killmails that came through the live feed are on it, not
-  the archive.
+  newest copy. Only killmails that came through R2Z2's feed (live or
+  backfill) are on it, not the archive.
+- **R2Z2.** `/ephemeral/sequence.json` and `/ephemeral/{seq}.json` answer
+  like `r2z2.zkillboard.com`, from the feed stored here: `{"killmail_id",
+  "hash", "esi", "zkb", "sequence_id", "uploaded_at"}`, 404 for a sequence
+  not stored. A client written for R2Z2 moves over by changing its base URL,
+  and gets files that never expire and no per-IP limit.
 
 JSON Lines and batch answers are gzipped when the client accepts it, which
 Go's HTTP client does by default; a day shrinks about seven times.
@@ -82,18 +89,23 @@ killmail zKillboard reprocesses changes.
 
 ## How the data gets in
 
-Two loops run in the process, both against R2Z2. zKillboard's terms are a
-non-empty User-Agent, compression, at most 15 requests a second per IP
-(shared with zkillbot and anything else in the cluster that reads R2Z2),
-and at least six seconds before asking again for a sequence that answered
-404.
+Three loops run in the process, all against R2Z2. zKillboard's terms are a
+non-empty User-Agent, compression, at most 15 requests a second per IP, and
+at least six seconds before asking again for a sequence that answered 404.
+Past the limit zKillboard bans the IP for an hour.
+
+The limit is per IP and the cluster leaves from one, so the process holds
+every request it makes, from all three loops, to `R2Z2_RATE` (2 a second,
+no bursts). A 403 or 429 holds every request for `R2Z2_BLOCK` (15 minutes),
+or longer if `Retry-After` asks. In November 2026 the other R2Z2 client in
+the cluster is wanderer-kills, at up to 10 a second while it catches up a
+backlog: two replicas of this server at 2 each keep the total at 14.
 
 **Live feed** ([internal/ingest/live.go](internal/ingest/live.go)). It
-fetches `ephemeral/{N}.json`, stores the killmail and moves to N+1, one
-request every 250 ms at most (`LIVE_INTERVAL`). A 404 past the feed's
-pointer (`sequence.json`, which trails the newest file by up to 51) is the
-head: wait six seconds and ask again. A killmail the feed sends again
-replaces the stored copy.
+fetches `ephemeral/{N}.json`, stores the killmail and moves to N+1. A 404
+past the feed's pointer (`sequence.json`, which trails the newest file by up
+to 51) is the head: wait six seconds and ask again. A killmail the feed
+sends again replaces the stored copy.
 
 The next sequence to fetch is written in the same batch as the killmail, so
 the cursor and the data never disagree. After a crash, a restart or an
@@ -106,6 +118,14 @@ and kept about six days in November 2026, so only an outage longer than that
 loses killmails here, and the history import brings them back, without
 zKillboard's values. Both cases are logged and counted in
 `evekills_live_skipped_sequences_total`.
+
+**Backfill** ([internal/ingest/backfill.go](internal/ingest/backfill.go)).
+The live feed starts at the head on an empty database, so it is real time
+from the first minute. The files R2Z2 had already published, about a week,
+are read by the backfill instead: oldest first, with its own cursor, once.
+They carry zKillboard's values, which the archive lacks. A killmail the live
+feed stored meanwhile keeps the live copy. If files expire while the
+backfill runs, it looks for the oldest one again and goes on from there.
 
 **History import** ([internal/ingest/history.go](internal/ingest/history.go)).
 Every hour (`HISTORY_INTERVAL`) it reads `history/totals.json`, the number of
@@ -123,15 +143,16 @@ killmails it already stored are skipped. `/v1/days` shows the state.
 
 ### First start
 
-On an empty database the live feed starts at the oldest file R2Z2 still has
-(`LIVE_START=oldest`), so the last week arrives with zKillboard's values.
-At 4 requests a second that backlog of about 100,000 files takes some
-seven hours. `LIVE_START=latest` starts at the head instead, and a number
+On an empty database the live feed starts at the head (`LIVE_START=latest`)
+and the backfill takes the week before it. `LIVE_START=oldest` makes the
+live feed start at the oldest file instead, with no backfill, and a number
 starts at that sequence.
 
-The history import meanwhile walks back to 2007: 6,930 days, about 30 GB
-downloaded, at about three seconds a day on the busy years. Expect six to
-seven hours. The server answers throughout, with whatever is in so far.
+The history import walks back to 2007: 6,930 days, about 30 GB downloaded,
+at about three seconds a day on the busy years. Expect seven to eight hours.
+The backfill shares the request budget with it, so its 100,000 files take
+about a day. The API answers throughout, with whatever is in so far, but
+`/readyz` fails until the history import has finished a pass (see Volume).
 
 ## Storage
 
@@ -152,6 +173,8 @@ s <seq:8>           live feed: <id:8> <uploaded_at:8>
 c <day:4>           killmails stored for the day
 h <day:4>           history import state of the day, JSON
 m r2z2-next         next R2Z2 sequence to fetch
+m r2z2-backfill     backfill cursor and end
+m history-synced    last finished pass of the history import
 ```
 
 ### Size
@@ -186,16 +209,30 @@ copies, and its backups a fourth.
 
 ### Volume
 
-One process owns the database, so the Deployment has one replica and
-`strategy: Recreate`. A rollout is a few seconds without the API: opening
-the database reads Pebble's manifest and replays the last WAL, not the
-data (half a second for the test database above).
+One process owns a database (Pebble locks its directory), so availability
+comes from replicas that each keep their own: a StatefulSet of two, each
+with its own volume and its own reading of R2Z2. A rolling update takes
+them one at a time, and a node that dies takes one replica with it while the
+other answers. The two answer the same killmails, give or take the seconds
+between their reads of the feed; a `/v1/feed` client can move between them,
+since both use R2Z2's sequence numbers.
 
-The volume is a LINSTOR `nvme-pool` PVC (three replicas, thin). An LSM tree
-fsyncs, renames and locks files, which is what NFS does worst, so
-`quantum-nfs` is not used. Everything but the zkb values of the live feed
-can be downloaded again from R2Z2, so losing the volume costs a day of
-re-import and the values of the killmails seen live until then.
+The volumes are LINSTOR `nvme-single` (one copy each, bound to the node of
+its pod): the second replica is the redundancy. An LSM tree fsyncs, renames
+and locks files, which is what NFS does worst, so `quantum-nfs` is not used.
+
+`/readyz` fails until the history import has finished a pass over every day,
+a mark stored in the database. A replica rebuilding from an empty volume
+stays out of the Service for the hours of the import while the other
+answers; a restart is ready at once. On the very first deploy both are
+rebuilding, so the Service has no replica for the first seven to eight
+hours. `READY_AFTER_HISTORY=false` turns the check off. Opening the database
+reads Pebble's manifest and replays the last WAL, not the data (half a
+second for the test database above).
+
+Everything but zKillboard's values can be downloaded again from R2Z2, so a
+lost volume costs a re-import and the values of the killmails that replica
+saw live; the other replica still has them.
 
 ## Configuration
 
@@ -209,18 +246,21 @@ Every setting is a flag or an environment variable; the flag wins.
 | `CACHE_BYTES` | `256MiB` | Pebble block cache |
 | `R2Z2_URL` | `https://r2z2.zkillboard.com` | |
 | `USER_AGENT` | `eve-kills-server/<version> (+https://github.com/dedo1911/eve-kills-server)` | sent to R2Z2 |
+| `R2Z2_RATE` | `2` | requests a second to R2Z2, all loops together (at most 15) |
+| `R2Z2_BLOCK` | `15m` | hold every R2Z2 request this long after a 403 or 429 |
 | `LIVE` | `true` | follow the live feed |
-| `LIVE_INTERVAL` | `250ms` | least time between two feed requests |
-| `LIVE_START` | `oldest` | first sequence on an empty database: `oldest`, `latest` or a number |
+| `LIVE_START` | `latest` | first sequence on an empty database: `latest`, `oldest` or a number |
+| `BACKFILL` | `true` | after a `latest` start, read the week R2Z2 had already published |
 | `HISTORY` | `true` | import the daily archives |
 | `HISTORY_INTERVAL` | `1h` | time between two reads of `totals.json` once nothing is left |
 | `HISTORY_PAUSE` | `1s` | wait between two days of an import |
+| `READY_AFTER_HISTORY` | `true` | fail `/readyz` until the history import has finished a pass |
 | `MAX_BATCH` | `1000` | IDs per batch request |
 | `LOG_LEVEL` | `info` | |
 | `SHUTDOWN_DELAY` | `2s` | wait after SIGTERM before stopping |
 | `GOMEMLIMIT` | 85% of the cgroup limit | |
 
-On SIGTERM the server fails `/readyz`, waits `SHUTDOWN_DELAY`, stops both
+On SIGTERM the server fails `/readyz`, waits `SHUTDOWN_DELAY`, stops the
 loops, ends the long polls and drains requests for up to 15 s. Every write
 is synced, so a kill at any point loses nothing.
 
@@ -232,11 +272,13 @@ On `ADMIN_ADDR`, `/metrics`:
   `evekills_response_bytes_total{route}`, `evekills_client_requests_total{client}`
   (the product name at the start of the User-Agent), `evekills_killmails_served_total`
 - `evekills_r2z2_requests_total{kind,code}` and `evekills_r2z2_request_duration_seconds{kind}`,
-  kind being `sequence`, `ephemeral`, `totals`, `hashes` or `raw`
+  kind being `sequence`, `ephemeral`, `totals`, `hashes` or `raw`;
+  `evekills_r2z2_blocked` is 1 while a 403 or 429 holds every request
 - `evekills_live_next_sequence`, `evekills_live_pointer_sequence`,
   `evekills_live_last_upload_timestamp_seconds` (lag: `time() - ` this),
   `evekills_live_killmails_total{result=new|updated}`,
-  `evekills_live_skipped_sequences_total{reason=hole|expired|invalid}`
+  `evekills_live_skipped_sequences_total{reason=hole|expired|invalid}` (backfill included)
+- `evekills_backfill_next_sequence`, `evekills_backfill_killmails_total{result=stored|kept}`
 - `evekills_history_days_total{result=imported|missing|failed}`,
   `evekills_history_killmails_total{result=new|known|invalid}`,
   `evekills_history_pending_days`, `evekills_history_last_sync_timestamp_seconds`

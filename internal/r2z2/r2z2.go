@@ -2,9 +2,10 @@
 // killmail files under /ephemeral and the daily archives under /history.
 //
 // zKillboard's terms (https://zkillboard.com/api/docs): a non-empty
-// User-Agent, compression, at most 15 requests a second per IP, and at
-// least six seconds before asking again for a sequence that answered 404.
-// The pacing is the caller's job; this package makes single requests.
+// User-Agent, compression, at most 15 requests a second per IP (an hour's
+// ban past it), and at least six seconds before asking again for a
+// sequence that answered 404. Client.Limiter enforces the request rate;
+// the six seconds are the caller's job.
 package r2z2
 
 import (
@@ -16,7 +17,10 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"golang.org/x/time/rate"
 
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
 )
@@ -45,6 +49,56 @@ type Client struct {
 	// request ("sequence", "ephemeral", "totals", "hashes", "raw"), the
 	// status code (0 for a transport error) and the time it took.
 	Observe func(kind string, status int, took time.Duration)
+	// Limiter, when set, is waited on before every request, so the live
+	// feed, its backfill and the history import share one budget.
+	Limiter *rate.Limiter
+	// BlockFor is how long every request waits after a 403 or a 429 that
+	// asks for less (zKillboard bans an IP over its limit for an hour).
+	BlockFor time.Duration
+
+	mu           sync.Mutex
+	blockedUntil time.Time
+}
+
+// BlockedUntil returns when requests resume after a 403 or 429; zero when
+// they are not held.
+func (c *Client) BlockedUntil() time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if time.Now().After(c.blockedUntil) {
+		return time.Time{}
+	}
+	return c.blockedUntil
+}
+
+// wait holds a request until the client is not blocked and the limiter
+// has a token.
+func (c *Client) wait(ctx context.Context) error {
+	if until := c.BlockedUntil(); !until.IsZero() {
+		t := time.NewTimer(time.Until(until))
+		defer t.Stop()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-t.C:
+		}
+	}
+	if c.Limiter != nil {
+		return c.Limiter.Wait(ctx)
+	}
+	return nil
+}
+
+func (c *Client) block(retryAfter time.Duration) {
+	d := max(retryAfter, c.BlockFor)
+	if d <= 0 {
+		return
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if until := time.Now().Add(d); until.After(c.blockedUntil) {
+		c.blockedUntil = until
+	}
 }
 
 // Ephemeral is one file of the live feed.
@@ -180,6 +234,9 @@ func (c *Client) get(ctx context.Context, kind, path string, timeout time.Durati
 	if hc == nil {
 		hc = http.DefaultClient
 	}
+	if err := c.wait(ctx); err != nil {
+		return err
+	}
 	start := time.Now()
 	resp, err := hc.Do(req)
 	status := 0
@@ -201,7 +258,11 @@ func (c *Client) get(ctx context.Context, kind, path string, timeout time.Durati
 		return ErrNotFound
 	case resp.StatusCode != http.StatusOK:
 		io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		return &StatusError{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
+		se := &StatusError{Status: resp.StatusCode, RetryAfter: retryAfter(resp.Header.Get("Retry-After"))}
+		if se.Status == http.StatusTooManyRequests || se.Status == http.StatusForbidden {
+			c.block(se.RetryAfter)
+		}
+		return se
 	}
 	// A Cloudflare challenge answers 200 with a page, not JSON.
 	if ct := resp.Header.Get("Content-Type"); ct != "" && !strings.Contains(ct, "json") {

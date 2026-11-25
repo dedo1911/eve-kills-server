@@ -109,3 +109,24 @@ func Build(esi, zkb []byte) ([]byte, error) {
 	buf.WriteByte('}')
 	return buf.Bytes(), nil
 }
+
+// Split takes a stored record apart again: the ESI killmail without zkb,
+// and the zkb object. CCP sends the ESI fields in alphabetical order, and
+// encoding/json writes a map in the same order, so the ESI part comes out
+// as it came in.
+func Split(rec []byte) (esi, zkb []byte, err error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(rec, &fields); err != nil {
+		return nil, nil, fmt.Errorf("killmail: %w", err)
+	}
+	zkb = fields["zkb"]
+	if zkb == nil {
+		zkb = []byte("{}")
+	}
+	delete(fields, "zkb")
+	esi, err = json.Marshal(fields)
+	if err != nil {
+		return nil, nil, err
+	}
+	return esi, zkb, nil
+}

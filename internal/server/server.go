@@ -81,6 +81,7 @@ func New(o Options) *Server {
 	s.handle("GET /v1/days", "days", s.days)
 	s.handle("GET /v1/days/{day}", "day", s.day)
 	s.handle("GET /v1/feed", "feed", s.feed)
+	s.handle("GET /ephemeral/{file}", "r2z2_ephemeral", s.ephemeral)
 	s.handle("GET /api/killID/{id}/{$}", "zkill_killid", s.zkillKillID)
 	s.handle("GET /api/killID/{id}", "zkill_killid", s.zkillKillID)
 	s.handle("/", "other", func(w http.ResponseWriter, r *http.Request) {

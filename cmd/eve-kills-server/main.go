@@ -24,6 +24,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/collectors"
 	"github.com/prometheus/client_golang/prometheus/promhttp"
+	"golang.org/x/time/rate"
 
 	"github.com/dedo1911/eve-kills-server/internal/config"
 	"github.com/dedo1911/eve-kills-server/internal/ingest"
@@ -51,8 +52,11 @@ func run() error {
 		r2z2URL         = flag.String("r2z2", env.String("R2Z2_URL", r2z2.DefaultBaseURL), "R2Z2 base URL (R2Z2_URL)")
 		userAgent       = flag.String("user-agent", env.String("USER_AGENT", ""), "User-Agent sent to R2Z2 (USER_AGENT); default names this server and its version")
 		live            = flag.Bool("live", env.Bool("LIVE", true), "follow the R2Z2 live feed (LIVE)")
-		liveInterval    = flag.Duration("live-interval", env.Duration("LIVE_INTERVAL", 250*time.Millisecond), "least time between two live feed requests (LIVE_INTERVAL)")
-		liveStart       = flag.String("live-start", env.String("LIVE_START", "oldest"), "first sequence on an empty database: oldest, latest or a number (LIVE_START)")
+		liveStart       = flag.String("live-start", env.String("LIVE_START", "latest"), "first sequence on an empty database: latest (and backfill the rest), oldest or a number (LIVE_START)")
+		backfill        = flag.Bool("backfill", env.Bool("BACKFILL", true), "on a database started at the head of the feed, read the files R2Z2 had already published (BACKFILL)")
+		r2z2Rate        = flag.Float64("r2z2-rate", env.Float("R2Z2_RATE", 2), "requests a second to R2Z2, all of them (R2Z2_RATE); zKillboard allows 15 per IP, shared with the rest of the cluster")
+		r2z2Block       = flag.Duration("r2z2-block", env.Duration("R2Z2_BLOCK", 15*time.Minute), "hold every R2Z2 request this long after a 403 or 429 (R2Z2_BLOCK)")
+		readyAfterHist  = flag.Bool("ready-after-history", env.Bool("READY_AFTER_HISTORY", true), "report ready only once the history import has finished a pass (READY_AFTER_HISTORY)")
 		history         = flag.Bool("history", env.Bool("HISTORY", true), "import R2Z2's daily archives (HISTORY)")
 		historyInterval = flag.Duration("history-interval", env.Duration("HISTORY_INTERVAL", time.Hour), "time between two checks of the archive totals (HISTORY_INTERVAL)")
 		historyPause    = flag.Duration("history-pause", env.Duration("HISTORY_PAUSE", time.Second), "wait between two days of an import (HISTORY_PAUSE)")
@@ -107,11 +111,35 @@ func run() error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	im := ingest.NewMetrics(reg)
+	if *r2z2Rate <= 0 || *r2z2Rate > 15 {
+		return fmt.Errorf("r2z2-rate %v: want more than 0 and at most 15", *r2z2Rate)
+	}
 	client := &r2z2.Client{
 		BaseURL:   *r2z2URL,
 		HTTP:      &http.Client{Transport: &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConnsPerHost: 4, IdleConnTimeout: 90 * time.Second, ResponseHeaderTimeout: 30 * time.Second}},
 		UserAgent: *userAgent,
 		Observe:   im.ObserveRequest,
+		// Burst 1: never more than the rate in any second.
+		Limiter:  rate.NewLimiter(rate.Limit(*r2z2Rate), 1),
+		BlockFor: *r2z2Block,
+	}
+
+	// Ready once the history import finished a pass, so a replica that is
+	// rebuilding its database stays out of the Service while the other
+	// answers. A finished pass is stored: a restart is ready at once.
+	var historyDone atomic.Bool
+	if !*history || !*readyAfterHist {
+		historyDone.Store(true)
+	}
+	historyReady := func() bool {
+		if historyDone.Load() {
+			return true
+		}
+		if _, ok, err := st.HistorySynced(); err == nil && ok {
+			historyDone.Store(true)
+			return true
+		}
+		return false
 	}
 
 	srv := server.New(server.Options{
@@ -121,14 +149,23 @@ func run() error {
 		Version:  version,
 		MaxBatch: *maxBatch,
 		Status: func() any {
-			next, ok, _ := st.Cursor()
-			states, _ := st.DayStates()
-			out := map[string]any{
-				"live":    map[string]any{"enabled": *live, "next_sequence": nil},
-				"history": map[string]any{"enabled": *history, "days_imported": len(states)},
+			liveState := map[string]any{"enabled": *live, "next_sequence": nil}
+			if next, ok, _ := st.Cursor(); ok {
+				liveState["next_sequence"] = next
 			}
-			if ok {
-				out["live"].(map[string]any)["next_sequence"] = next
+			backfillState := map[string]any{"enabled": *backfill, "next_sequence": nil, "end_sequence": nil}
+			if next, end, ok, _ := st.Backfill(); ok {
+				backfillState["next_sequence"], backfillState["end_sequence"] = next, end
+				backfillState["done"] = next >= end && next != 0
+			}
+			states, _ := st.DayStates()
+			historyState := map[string]any{"enabled": *history, "days_imported": len(states), "last_finished_pass": nil}
+			if t, ok, _ := st.HistorySynced(); ok {
+				historyState["last_finished_pass"] = t
+			}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState}
+			if until := client.BlockedUntil(); !until.IsZero() {
+				out["r2z2_blocked_until"] = until.UTC()
 			}
 			return out
 		},
@@ -142,6 +179,10 @@ func run() error {
 	adminMux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
 		if !ready.Load() {
 			http.Error(w, "not ready", http.StatusServiceUnavailable)
+			return
+		}
+		if !historyReady() {
+			http.Error(w, "not ready: the history import has not finished a pass", http.StatusServiceUnavailable)
 			return
 		}
 		w.Write([]byte("ok\n"))
@@ -190,11 +231,19 @@ func run() error {
 	if *live {
 		l := &ingest.Live{
 			Feed: client, Store: st, Log: log.With("component", "live"),
-			Interval: *liveInterval, Start: *liveStart, Metrics: im,
+			Start: *liveStart, Metrics: im,
 		}
 		wg.Go(func() {
 			if err := l.Run(ingestCtx); err != nil {
 				errc <- fmt.Errorf("live feed: %w", err)
+			}
+		})
+	}
+	if *live && *backfill {
+		b := &ingest.Backfill{Feed: client, Store: st, Log: log.With("component", "backfill"), Metrics: im}
+		wg.Go(func() {
+			if err := b.Run(ingestCtx); err != nil {
+				errc <- fmt.Errorf("backfill: %w", err)
 			}
 		})
 	}
