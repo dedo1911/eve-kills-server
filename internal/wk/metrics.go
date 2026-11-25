@@ -47,6 +47,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "GET /api/v1/killmail/{id}: found or not_found.",
 		}, []string{"result"}),
 	}
+	// Every kind starts at 0: the first event counts in rate(), and with no
+	// client connected the connections read 0 rather than nothing, which
+	// is what the alert on SSE clients compares.
+	for _, k := range []string{"sse", "v1", "v2"} {
+		m.connections.WithLabelValues(k)
+	}
+	for _, k := range []string{"sse", "websocket", "preload"} {
+		m.pushed.WithLabelValues(k)
+	}
+	for _, e := range []string{"heartbeat", "phx_join", "phx_leave", "subscribe_systems", "unsubscribe_systems",
+		"subscribe_characters", "unsubscribe_characters", "get_status", "other", "invalid"} {
+		m.frames.WithLabelValues(e)
+	}
+	for _, r := range []string{"found", "not_found"} {
+		m.lookups.WithLabelValues(r)
+	}
 	if reg != nil {
 		reg.MustRegister(m.connections, m.live, m.pushed, m.dropped, m.preloads, m.frames, m.lookups)
 	}

@@ -128,6 +128,15 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "Killmails the index backfill has indexed.",
 		}),
 	}
+	// Every result starts at 0: rate() and increase() count nothing for a
+	// series until its second sample, so a series born at its first Add
+	// hides that Add. The backfill's first expiry, 16,111 sequences in one
+	// step, showed as 0 that way.
+	zero(m.liveKillmails, "new", "updated")
+	zero(m.liveSkipped, "hole", "expired", "invalid")
+	zero(m.historyDays, "imported", "missing", "failed")
+	zero(m.historyKillmails, "new", "known", "invalid")
+	zero(m.backfillKillmails, "stored", "kept")
 	if reg != nil {
 		reg.MustRegister(m.requests, m.reqTime, m.liveNext, m.livePointer, m.liveKillmails, m.liveSkipped,
 			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync,
@@ -136,6 +145,13 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.indexDone, m.indexAfter, m.indexTarget, m.indexKillmails)
 	}
 	return m
+}
+
+// zero creates the series of a counter for each value of its one label.
+func zero(c *prometheus.CounterVec, values ...string) {
+	for _, v := range values {
+		c.WithLabelValues(v)
+	}
 }
 
 // ObserveRequest is the r2z2.Client Observe hook.

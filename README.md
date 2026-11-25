@@ -220,10 +220,10 @@ the pointer means the file should exist: after a second 404 on it the loop
 tries the next ten. If one of them exists, the missing ones were a hole and
 are skipped. If none does, the feed expired past the cursor, and a binary
 search finds the oldest file R2Z2 still has. R2Z2 promises 24 hours of feed
-and kept about six days in November 2026, so only an outage longer than that
-loses killmails here, and the history import brings them back, without
-zKillboard's values. Both cases are logged and counted in
-`evekills_live_skipped_sequences_total`.
+and in November 2026 kept seven days, deleting what is older in bulk rather
+than file by file. Only an outage longer than that loses killmails here,
+and the history import brings them back, without zKillboard's values. Both
+cases are logged and counted in `evekills_live_skipped_sequences_total`.
 
 **Backfill** ([internal/ingest/backfill.go](internal/ingest/backfill.go)).
 The live feed starts at the head on an empty database, so it is real time
@@ -231,7 +231,12 @@ from the first minute. The files R2Z2 had already published, about a week,
 are read by the backfill instead: oldest first, with its own cursor, once.
 They carry zKillboard's values, which the archive lacks. A killmail the live
 feed stored meanwhile keeps the live copy. If files expire while the
-backfill runs, it looks for the oldest one again and goes on from there.
+backfill runs, it looks for the oldest one again and goes on from there,
+counting the jump as `expired`. On the first deploy (2026-11-25) R2Z2 deleted
+the files older than seven days ten minutes after the backfill started at
+them: 16,111 sequences, 27 hours of uploads, that came in from the archive
+without zKillboard's values. Every counter starts at 0, so a jump like that
+shows in `increase()`; a series born at its first `Add` hides it.
 
 **History import** ([internal/ingest/history.go](internal/ingest/history.go)).
 Every hour (`HISTORY_INTERVAL`) it reads `history/totals.json`, the number of

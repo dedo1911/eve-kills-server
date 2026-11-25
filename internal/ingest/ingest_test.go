@@ -11,6 +11,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
 	"github.com/dedo1911/eve-kills-server/internal/r2z2"
 	"github.com/dedo1911/eve-kills-server/internal/store"
@@ -433,5 +435,35 @@ func TestIndexer(t *testing.T) {
 	// Done: the next start does nothing.
 	if err := x.Run(context.Background()); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestMetricsStartAtZero(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	NewMetrics(reg)
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]bool{}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				got[f.GetName()+"/"+l.GetValue()] = m.GetCounter().GetValue() == 0
+			}
+		}
+	}
+	for _, want := range []string{
+		"evekills_live_skipped_sequences_total/hole",
+		"evekills_live_skipped_sequences_total/expired",
+		"evekills_live_skipped_sequences_total/invalid",
+		"evekills_live_killmails_total/new",
+		"evekills_history_days_total/failed",
+		"evekills_history_killmails_total/known",
+		"evekills_backfill_killmails_total/stored",
+	} {
+		if zero, ok := got[want]; !ok || !zero {
+			t.Errorf("%s: present %v at zero %v", want, ok, zero)
+		}
 	}
 }

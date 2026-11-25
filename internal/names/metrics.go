@@ -37,6 +37,13 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Help: "ESI requests not made because the error budget was at or below the floor.",
 		}),
 	}
+	// Every result starts at 0, so the first one counts in rate().
+	for _, r := range []string{"cached", "esi", "missing", "failed"} {
+		m.lookups.WithLabelValues(r)
+	}
+	for _, r := range []string{"fetched", "failed"} {
+		m.tickers.WithLabelValues(r)
+	}
 	if reg != nil {
 		reg.MustRegister(m.lookups, m.tickers, m.esiRequests, m.sdeRequests, m.budgetHold)
 	}
