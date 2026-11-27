@@ -33,6 +33,8 @@ import (
 	"github.com/dedo1911/eve-kills-server/internal/server"
 	"github.com/dedo1911/eve-kills-server/internal/store"
 	"github.com/dedo1911/eve-kills-server/internal/wk"
+	"github.com/dedo1911/eve-kills-server/internal/zkbprices"
+	"github.com/dedo1911/eve-kills-server/internal/zkbvalue"
 )
 
 var version = "dev"
@@ -64,6 +66,11 @@ func run() error {
 		esiRate         = flag.Float64("esi-rate", env.Float("ESI_RATE", 10), "requests a second to ESI for names and tickers (ESI_RATE)")
 		sdeURL          = flag.String("sde", env.String("SDE_URL", "http://eve-sde-server.dedo1911.svc.cluster.local:8080"), "eve-sde-server base URL, for ship names, empty to leave them out (SDE_URL)")
 		history         = flag.Bool("history", env.Bool("HISTORY", true), "import R2Z2's daily archives (HISTORY)")
+		values          = flag.Bool("values", env.Bool("VALUES", true), "compute zKillboard's values for archived killmails; needs SDE_URL (VALUES)")
+		zkbURL          = flag.String("zkb", env.String("ZKB_URL", zkbprices.DefaultBaseURL), "zKillboard base URL, for its price history (ZKB_URL)")
+		zkbRate         = flag.Float64("zkb-rate", env.Float("ZKB_RATE", 1), "requests a second to zKillboard's price API (ZKB_RATE)")
+		fullBefore      = flag.String("values-full-history-before", env.String("VALUES_FULL_HISTORY_BEFORE", "2023-06-21"), "price killmails before this day (YYYY-MM-DD) with the whole history, as zKillboard recalculated them (VALUES_FULL_HISTORY_BEFORE)")
+		zkbBlock        = flag.Duration("zkb-block", env.Duration("ZKB_BLOCK", 15*time.Minute), "hold price requests this long after a 429 without Retry-After, four times as long after a 403 (ZKB_BLOCK)")
 		historyInterval = flag.Duration("history-interval", env.Duration("HISTORY_INTERVAL", time.Hour), "time between two checks of the archive totals (HISTORY_INTERVAL)")
 		historyPause    = flag.Duration("history-pause", env.Duration("HISTORY_PAUSE", time.Second), "wait between two days of an import (HISTORY_PAUSE)")
 		maxBatch        = flag.Int("max-batch", env.Int("MAX_BATCH", server.DefaultMaxBatch), "IDs per batch request (MAX_BATCH)")
@@ -173,7 +180,14 @@ func run() error {
 			if ist, err := st.IndexState(); err == nil && !ist.Done {
 				indexState["backfill_after_killmail_id"] = ist.After
 			}
-			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState}
+			valuesState := map[string]any{"enabled": *values && *sdeURL != ""}
+			if vst, err := st.ValuesState(); err == nil {
+				valuesState["complete"] = vst.Done
+				if !vst.Done {
+					valuesState["walk_after_killmail_id"] = vst.After
+				}
+			}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "values": valuesState}
 			if until := client.BlockedUntil(); !until.IsZero() {
 				out["r2z2_blocked_until"] = until.UTC()
 			}
@@ -288,6 +302,37 @@ func run() error {
 				errc <- fmt.Errorf("backfill: %w", err)
 			}
 		})
+	}
+	if *values && *sdeURL != "" {
+		if *zkbRate <= 0 || *zkbRate > 5 {
+			return fmt.Errorf("zkb-rate %v: want more than 0 and at most 5", *zkbRate)
+		}
+		before, err := time.Parse("2006-01-02", *fullBefore)
+		if err != nil {
+			return fmt.Errorf("values-full-history-before: %w", err)
+		}
+		httpc := &http.Client{Timeout: time.Minute}
+		val := &ingest.Valuer{
+			Store: st,
+			Prices: &zkbprices.Client{
+				BaseURL: *zkbURL, HTTP: httpc, UserAgent: *userAgent,
+				Limiter: rate.NewLimiter(rate.Limit(*zkbRate), 1), BlockFor: *zkbBlock,
+				Observe: im.ObservePrices,
+			},
+			LoadSDE: func(ctx context.Context) (*zkbvalue.SDE, error) {
+				return zkbvalue.LoadSDE(ctx, httpc, *sdeURL, *userAgent)
+			},
+			Log:               log.With("component", "values"),
+			Metrics:           im,
+			FullHistoryBefore: before,
+		}
+		wg.Go(func() {
+			if err := val.Run(ingestCtx); err != nil {
+				errc <- fmt.Errorf("values: %w", err)
+			}
+		})
+	} else if *values {
+		log.Warn("values: SDE_URL is empty, archived killmails keep only their hash")
 	}
 	ix := &ingest.Indexer{Store: st, Log: log.With("component", "index"), Metrics: im}
 	wg.Go(func() {

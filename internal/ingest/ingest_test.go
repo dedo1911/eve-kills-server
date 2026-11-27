@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -16,6 +20,8 @@ import (
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
 	"github.com/dedo1911/eve-kills-server/internal/r2z2"
 	"github.com/dedo1911/eve-kills-server/internal/store"
+	"github.com/dedo1911/eve-kills-server/internal/zkbprices"
+	"github.com/dedo1911/eve-kills-server/internal/zkbvalue"
 )
 
 var quiet = slog.New(slog.NewTextHandler(io.Discard, nil))
@@ -466,4 +472,96 @@ func TestMetricsStartAtZero(t *testing.T) {
 			t.Errorf("%s: present %v at zero %v", want, ok, zero)
 		}
 	}
+}
+
+func TestValuer(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	var priceCalls atomic.Int32
+	zkb := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		priceCalls.Add(1)
+		var id int
+		fmt.Sscanf(r.URL.Path, "/api/prices/%d/", &id)
+		// Every type costs its ID in ISK, every day of 2020.
+		var b strings.Builder
+		b.WriteString(`{"typeID":` + strconv.Itoa(id))
+		for d := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC); d.Year() == 2020; d = d.AddDate(0, 0, 1) {
+			fmt.Fprintf(&b, `,%q:%d`, d.Format("2006-01-02"), id)
+		}
+		fmt.Fprintf(&b, `,"currentPrice":%d}`, id)
+		w.Write([]byte(b.String()))
+	}))
+	defer zkb.Close()
+	sde := &zkbvalue.SDE{Types: map[int32]zkbvalue.TypeInfo{587: {Group: 25, Category: 6}, 2873: {Group: 55, Category: 7}}}
+	rec := func(id int64, at, zkbJSON string) store.Killmail {
+		esi := fmt.Sprintf(`{"attackers":[],"killmail_id":%d,"killmail_time":%q,"victim":{"items":[{"flag":27,"item_type_id":2873,"quantity_destroyed":2,"singleton":0}],"ship_type_id":587}}`, id, at)
+		r, err := killmail.Build([]byte(esi), []byte(zkbJSON))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return store.Killmail{ID: id, Day: 20200601, Record: r}
+	}
+	s.PutHistory([]store.Killmail{rec(10, "2020-06-01T10:00:00Z", `{"hash":"a"}`), rec(11, "2020-06-01T11:00:00Z", `{"hash":"b"}`)})
+	s.PutLive(rec(12, "2020-06-01T12:00:00Z", `{"hash":"c","totalValue":7}`), 1, 1, 2)
+	// Stored before the value pass existed: no pending mark, only the walk finds it.
+	s.PutHistory([]store.Killmail{rec(13, "2020-06-01T13:00:00Z", `{"hash":"d"}`)})
+	if err := s.PutComputed([]store.Computed{{ID: 13}}, nil); err != nil { // drops the mark only
+		t.Fatal(err)
+	}
+
+	m := NewMetrics(nil)
+	v := &Valuer{
+		Store:   s,
+		Prices:  &zkbprices.Client{BaseURL: zkb.URL, HTTP: zkb.Client(), UserAgent: "test"},
+		LoadSDE: func(context.Context) (*zkbvalue.SDE, error) { return sde, nil },
+		Log:     quiet, Metrics: m, Batch: 1, Idle: time.Hour,
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- v.Run(ctx) }()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		st, _ := s.ValuesState()
+		if st.Done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("walk not done")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	// Ship 587 + two modules at 2873 each.
+	want := `"zkb":{"hash":"a","fittedValue":6333,"droppedValue":0,"destroyedValue":6333,"totalValue":6333,"totalDroppableValue":0,"computed":true}}`
+	if got, src := getRec(t, s, 10); src != store.SourceHistory || !strings.HasSuffix(got, want) {
+		t.Fatalf("killmail 10: %s %v", got, src)
+	}
+	if got, _ := getRec(t, s, 11); !strings.Contains(got, `"hash":"b","fittedValue":6333`) {
+		t.Fatalf("killmail 11: %s", got)
+	}
+	if got, _ := getRec(t, s, 13); !strings.Contains(got, `"hash":"d","fittedValue":6333`) {
+		t.Fatalf("killmail 13, found only by the walk: %s", got)
+	}
+	if got, src := getRec(t, s, 12); src != store.SourceLive || !strings.HasSuffix(got, `"zkb":{"hash":"c","totalValue":7}}`) {
+		t.Fatalf("live killmail touched: %s %v", got, src)
+	}
+	// Two types, fetched once each and stored.
+	if n, _ := s.PriceCount(); n != 2 || priceCalls.Load() != 2 {
+		t.Fatalf("prices: %d stored, %d requests", n, priceCalls.Load())
+	}
+	if ids, _ := s.PendingValues(10); len(ids) != 0 {
+		t.Fatalf("pending left: %v", ids)
+	}
+}
+
+func getRec(t *testing.T, s *store.Store, id int64) (string, store.Source) {
+	t.Helper()
+	rec, src, ok, err := s.Get(id)
+	if err != nil || !ok {
+		t.Fatalf("get %d: %v %v", id, ok, err)
+	}
+	return string(rec), src
 }

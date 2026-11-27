@@ -29,12 +29,22 @@ without the array around it, and without names or other ESI lookups.
 
 The `zkb` object is what R2Z2's live feed published, field for field. The
 archive is different: `history/raw/{day}.json` holds the ESI killmail only,
-and `history/{day}.json` its hash. A killmail the server first saw in the
-archive therefore has `"zkb": {"hash": "..."}` and nothing else, no values,
-labels or flags. That covers everything older than the day the server first
-started, minus the week of feed R2Z2 still had then (see "First start"). A
-handful of archived killmails (16 of 12,441 on 2026-11-19) have no entry in
-the hash index and get `"zkb": {}`.
+and `history/{day}.json` its hash. That covers everything older than the
+day the server first started, minus the week of feed R2Z2 still had then
+(see "First start"). A killmail the server first saw in the archive is
+stored with `"zkb": {"hash": "..."}`, and the value pass then adds the value
+fields it computes the way zKillboard does (see "Values of archived
+killmails"), marked `"computed": true`:
+
+```json
+"zkb":{"hash":"e32eb2e5...","fittedValue":326269.17,"droppedValue":60280.92,
+       "destroyedValue":266001.17,"totalValue":326282.09,"totalDroppableValue":121265.42,
+       "computed":true}
+```
+
+Labels, `points`, `npc`, `solo`, `awox`, `locationID` and `attackerCount`
+stay zKillboard's alone. A handful of archived killmails (16 of 12,441 on
+2026-11-19) have no entry in the hash index and get no `hash`.
 
 ## API
 
@@ -252,6 +262,62 @@ left alone. The day's state is written only after all its killmails are,
 so an interrupted day is imported again on the next pass, and the
 killmails it already stored are skipped. `/v1/days` shows the state.
 
+**Values of archived killmails** ([internal/zkbvalue](internal/zkbvalue),
+[internal/ingest/values.go](internal/ingest/values.go)). zKillboard's own
+code, ported: `Price::getItemPrice` and `Build::getItemPrice` for the price
+of a type on a date, and the sums of `cron/3.queueProcess.php` for the five
+value fields (github.com/zKillboard/zKillboard, commit f90a16e8 of
+2026-11-26). A type's price on a date is the average of its last 34 daily
+prices without the two highest and two lowest, or the day's own price when
+that is lower. Rare ships and manipulated items have hand-set prices, some
+changing on a date. Rigs, titans, supercarriers and types without a usable
+price cost their blueprint's materials at ME 10. SKINs are worth 0.01 and
+capsules 10,000. The sums count what zKillboard counts: modules, rigs,
+subsystems and fighters in their slots as fitted; everything inside a
+destroyed container as destroyed; blueprint copies, ships in a frigate bay
+and the golden pod implant at 0.01; rigs and subsystems out of the
+droppable value.
+
+The daily prices are zKillboard's, from `/api/prices/{typeID}/`: one request
+per type, at `ZKB_RATE` (one a second), stored for good under `p<type>`.
+About 30,000 types appear on killmails, so the first pass spends about eight
+hours on prices. Each replica fetches its own; Cloudflare serves zKillboard's
+answers from its cache for an hour, so the second replica's requests mostly
+stop there. A 429 holds every price request for its `Retry-After` (or
+`ZKB_BLOCK`, 15 minutes), a 403 four times as long.
+
+zKillboard computes a killmail's values when it comes in, with the history
+it has then: the days before the kill. At some point it recalculated every
+killmail up to mid-2023 with the whole history. The pass does the same:
+killmails before `VALUES_FULL_HISTORY_BEFORE` are priced with the whole
+history, later ones with the days before their price day (the kill time
+minus an hour, as zKillboard uses). Compared with zKillboard's `totalValue`
+on samples of real killmails (`ZKB_CHECK=1 go test -run
+TestCheckAgainstZKillboard ./internal/zkbprices/`, November 2026):
+
+| killmails | priced with | sampled | median off, per day | within 1% | within 5% |
+|---|---|---|---|---|---|
+| five days from 2010-06-10 to 2023-06-20 | the whole history | 46 | 0.00% | 46 | 46 |
+| sixteen days from 2023-06-23 to 2026-11-10 | the days before the kill | 128 | 0.00% to 0.33% | 117 | 126 |
+| live feed, 2026-11-20, two samples | the days before the kill | 54 | 0.14% and 0.16% | 50 | 51 |
+
+2023-06-20 matches the whole history and 2023-06-23 the days before, so the
+default cut-off is 2023-06-21.
+
+The misses are items new to the market with a short, falling history, such
+as the Strategic Intel of the faction warfare update: zKillboard priced them
+with the few days it had when the killmail came in. zKillboard also adds
+hand-set prices now and then (`fixed.go` mirrors them at that commit).
+
+The pass walks every stored killmail once, in ID order, keeping its position
+in `m values`, and rewrites the archived ones; a killmail from the live feed
+or its backfill is never touched, and one that the live feed replaces while
+the pass runs keeps the live copy. Archived killmails stored later (after an
+outage longer than the feed's seven days, or ones zKillboard got late) are
+marked pending by the history import and computed two days after their
+kill, once their prices are in zKillboard's history. A new `valuesVersion`
+in the code starts the walk over.
+
 ### First start
 
 On an empty database the live feed starts at the head (`LIVE_START=latest`)
@@ -299,6 +365,9 @@ i <kind:1> <entity:4> <role:1> <day:4> <id:8>
                     participant index, empty value: kind is character,
                     corporation or alliance, role kill (attacker) or loss (victim)
 m index             index layout version, done flag and backfill position
+p <type:4>          zKillboard's price history of a type: fetch time, current price, days, prices
+v <id:8>            archived killmail waiting for its values, empty value
+m values            value pass version, done flag and walk position
 ```
 
 Under one entity and role the index keys sort by day and then by ID, so a
@@ -393,6 +462,11 @@ Every setting is a flag or an environment variable; the flag wins.
 | `HISTORY` | `true` | import the daily archives |
 | `HISTORY_INTERVAL` | `1h` | time between two reads of `totals.json` once nothing is left |
 | `HISTORY_PAUSE` | `1s` | wait between two days of an import |
+| `VALUES` | `true` | compute zKillboard's values for archived killmails (needs `SDE_URL`) |
+| `VALUES_FULL_HISTORY_BEFORE` | `2023-06-21` | killmails before this day are priced with the whole history |
+| `ZKB_URL` | `https://zkillboard.com` | for `/api/prices/{typeID}/` |
+| `ZKB_RATE` | `1` | requests a second to zKillboard's price API (at most 5) |
+| `ZKB_BLOCK` | `15m` | hold price requests this long after a 429, four times as long after a 403 |
 | `READY_AFTER_HISTORY` | `true` | fail `/readyz` until the history import has finished a pass |
 | `COMPAT_ADDR` | `:4004` | wanderer-kills-compatible API, empty to disable |
 | `ESI_URL` | `https://esi.evetech.net` | names for the compatible API |
@@ -438,6 +512,10 @@ On `ADMIN_ADDR`, `/metrics`:
 - `evekills_index_complete`, `evekills_index_backfill_after_killmail_id`,
   `evekills_index_backfill_target_killmail_id`, `evekills_index_backfill_killmails_total`:
   the backfill of the participant index
+- `evekills_values_killmails_total{result=computed|kept}`, `evekills_values_walk_after_killmail_id`,
+  `evekills_values_walk_target_killmail_id`, `evekills_values_complete`: the value pass
+- `evekills_prices_types`, `evekills_prices_requests_total{code}`, `evekills_prices_blocked`:
+  zKillboard's price histories
 - `evekills_compat_connections{kind=sse|v1|v2}`, `evekills_compat_killmails_sent_total{kind}`,
   `evekills_compat_preloads_total`, `evekills_compat_dropped_subscribers_total`,
   `evekills_compat_frames_total{event}`, `evekills_compat_killmail_lookups_total{result}`

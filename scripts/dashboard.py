@@ -201,6 +201,26 @@ ts(16, 8, "Read amplification", "Sorted runs a lookup may read, per replica. Hig
    calcs=("lastNotNull", "max"))
 y[0] += 8
 
+# Values of archived killmails: computed from zKillboard's price history.
+row("Archive values")
+gauge(0, 8, "Value pass by replica", "How far the pass that computes zKillboard's values for archived "
+      "killmails has walked, by killmail ID, per replica. At 100% every archived killmail has values; "
+      "later ones are computed two days after their kill.",
+      f"({m('evekills_values_complete')} == 1) or on (pod) clamp_max({m('evekills_values_walk_after_killmail_id')}"
+      f" / on (pod) {m('evekills_values_walk_target_killmail_id')}, 1)")
+stat(8, 4, "Price histories", "Types whose zKillboard price history is stored, most in any replica. Each "
+     "is one request to zkillboard.com/api/prices/, made once.",
+     f"max({m('evekills_prices_types')})", "short", 0, graph="none")
+stat(12, 4, "Price API held", "1 while zKillboard has asked us to wait (429) or blocked us (403), any replica.",
+     f"max({m('evekills_prices_blocked')}) or vector(0)", "short", 0,
+     [{"color": OK, "value": None}, {"color": BAD, "value": 1}], graph="none")
+ts(16, 8, "Values computed", "Archived killmails rewritten with values per second, and price requests to "
+   "zKillboard by status code.",
+   [target(f"sum by (pod) ({rate('evekills_values_killmails_total', 'result=\"computed\"')})", "{{pod}} killmails"),
+    target(f"sum by (code) ({rate('evekills_prices_requests_total')})", "prices {{code}}", "B")],
+   "short", h=4)
+y[0] += 4
+
 # Live feed
 row("Live feed")
 stat(0, 4, "Lag", "Seconds since the upload time of the newest killmail read from the feed, worst replica. "

@@ -17,6 +17,7 @@
 //	n <id:8>            name cache of the compatibility layer, JSON
 //	i ...               who was on each killmail, see index.go
 //	m index             how far the index backfill has got
+//	p, v, m values      computed values of archived killmails, see values.go
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -166,6 +167,10 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, err
 	}
 	if err := s.openIndex(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openValues(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -406,6 +411,7 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 		}
 		b.Set(killmailKey(km.ID), encodeRecord(SourceHistory, km.Record), nil)
 		b.Set(dayKey(km.Day, km.ID), nil, nil)
+		b.Set(pendingKey(km.ID), nil, nil)
 		s.index(b, km)
 		delta[km.Day]++
 		inserted++

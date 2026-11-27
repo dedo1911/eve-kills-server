@@ -32,6 +32,13 @@ type Metrics struct {
 	indexAfter        prometheus.Gauge
 	indexTarget       prometheus.Gauge
 	indexKillmails    prometheus.Counter
+	valuesKillmails   *prometheus.CounterVec
+	valuesAfter       prometheus.Gauge
+	valuesTarget      prometheus.Gauge
+	valuesDone        prometheus.Gauge
+	priceTypes        prometheus.Gauge
+	priceRequests     *prometheus.CounterVec
+	priceBlocked      prometheus.Gauge
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -127,6 +134,34 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_index_backfill_killmails_total",
 			Help: "Killmails the index backfill has indexed.",
 		}),
+		valuesKillmails: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_values_killmails_total",
+			Help: "Archived killmails the value pass handled: computed (rewritten with values), kept (the live feed's copy had replaced it).",
+		}, []string{"result"}),
+		valuesAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_values_walk_after_killmail_id",
+			Help: "The last killmail ID the value pass has walked past; it walks the stored killmails in ID order.",
+		}),
+		valuesTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_values_walk_target_killmail_id",
+			Help: "The highest killmail ID stored when the value pass started its walk: where it ends.",
+		}),
+		valuesDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_values_complete",
+			Help: "1 once the value pass has walked every stored killmail; later archived killmails are computed as they come.",
+		}),
+		priceTypes: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_prices_types",
+			Help: "Types with zKillboard's price history stored.",
+		}),
+		priceRequests: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_prices_requests_total",
+			Help: "Requests to zKillboard's /api/prices/{typeID}/ by status code; 0 is a transport error.",
+		}, []string{"code"}),
+		priceBlocked: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_prices_blocked",
+			Help: "1 while every request to zKillboard's price API is held after a 429 or a 403.",
+		}),
 	}
 	// Every result starts at 0: rate() and increase() count nothing for a
 	// series until its second sample, so a series born at its first Add
@@ -137,12 +172,14 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	zero(m.historyDays, "imported", "missing", "failed")
 	zero(m.historyKillmails, "new", "known", "invalid")
 	zero(m.backfillKillmails, "stored", "kept")
+	zero(m.valuesKillmails, "computed", "kept")
 	if reg != nil {
 		reg.MustRegister(m.requests, m.reqTime, m.liveNext, m.livePointer, m.liveKillmails, m.liveSkipped,
 			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync,
 			m.backfillNext, m.backfillKillmails, m.blocked,
 			m.zkillKillmails, m.zkillDays, m.daysImported, m.oldestImported,
-			m.indexDone, m.indexAfter, m.indexTarget, m.indexKillmails)
+			m.indexDone, m.indexAfter, m.indexTarget, m.indexKillmails,
+			m.valuesKillmails, m.valuesAfter, m.valuesTarget, m.valuesDone, m.priceTypes, m.priceRequests, m.priceBlocked)
 	}
 	return m
 }
@@ -151,6 +188,17 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 func zero(c *prometheus.CounterVec, values ...string) {
 	for _, v := range values {
 		c.WithLabelValues(v)
+	}
+}
+
+// ObservePrices is the zkbprices.Client Observe hook.
+func (m *Metrics) ObservePrices(status int, _ time.Duration) {
+	m.priceRequests.WithLabelValues(strconv.Itoa(status)).Inc()
+	switch {
+	case status == 403 || status == 429:
+		m.priceBlocked.Set(1)
+	case status != 0:
+		m.priceBlocked.Set(0)
 	}
 }
 

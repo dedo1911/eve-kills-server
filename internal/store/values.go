@@ -1,0 +1,207 @@
+package store
+
+import (
+	"encoding/binary"
+	"errors"
+
+	"github.com/cockroachdb/pebble/v2"
+)
+
+// Computed values of archived killmails (see package zkbvalue):
+//
+//	p <type:4>    zKillboard's price history of a type (zkbprices.Encode)
+//	v <id:8>      an archived killmail stored after the value pass walked
+//	              past it, waiting for its values; empty value
+//	m values      <version:1> <done:1> <after:8>: how far the walk over
+//	              the stored killmails has got
+//
+// The pass walks every stored killmail once, in ID order, and rewrites the
+// archived ones with values. Killmails the history import stores later get
+// a v marker in the same batch, and the pass takes them from there.
+
+const (
+	prefixPrice   = 'p'
+	prefixPending = 'v'
+)
+
+// valuesVersion is the version of the value computation. Open starts the
+// walk over when the stored one differs, so every archived killmail is
+// computed again.
+const valuesVersion = 1
+
+var keyValues = []byte("m values")
+
+// ValuesState is how far the value pass has walked.
+type ValuesState struct {
+	Done  bool
+	After int64
+}
+
+func (s *Store) openValues() error {
+	v, closer, err := s.db.Get(keyValues)
+	if err == nil {
+		current := len(v) == 10 && v[0] == valuesVersion
+		closer.Close()
+		if current {
+			return nil
+		}
+	} else if !errors.Is(err, pebble.ErrNotFound) {
+		return err
+	}
+	return s.db.Set(keyValues, valuesValue(ValuesState{}), pebble.Sync)
+}
+
+func valuesValue(st ValuesState) []byte {
+	v := make([]byte, 10)
+	v[0] = valuesVersion
+	if st.Done {
+		v[1] = 1
+	}
+	binary.BigEndian.PutUint64(v[2:], uint64(st.After))
+	return v
+}
+
+// ValuesState returns how far the value pass has walked.
+func (s *Store) ValuesState() (ValuesState, error) {
+	v, closer, err := s.db.Get(keyValues)
+	if errors.Is(err, pebble.ErrNotFound) {
+		return ValuesState{}, nil
+	}
+	if err != nil {
+		return ValuesState{}, err
+	}
+	defer closer.Close()
+	if len(v) != 10 {
+		return ValuesState{}, errors.New("store: bad values state")
+	}
+	return ValuesState{Done: v[1] == 1, After: int64(binary.BigEndian.Uint64(v[2:]))}, nil
+}
+
+// Price returns the stored price history of a type.
+func (s *Store) Price(typeID int32) ([]byte, bool, error) {
+	v, closer, err := s.db.Get(priceKey(typeID))
+	if errors.Is(err, pebble.ErrNotFound) {
+		return nil, false, nil
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	defer closer.Close()
+	return append([]byte(nil), v...), true, nil
+}
+
+// PutPrice stores the price history of a type. Not synced: a lost one is
+// fetched again.
+func (s *Store) PutPrice(typeID int32, b []byte) error {
+	return s.db.Set(priceKey(typeID), b, pebble.NoSync)
+}
+
+// PriceCount returns how many types have a stored price history.
+func (s *Store) PriceCount() (int, error) {
+	it, err := s.db.NewIter(prefixBounds([]byte{prefixPrice}))
+	if err != nil {
+		return 0, err
+	}
+	n := 0
+	for it.First(); it.Valid(); it.Next() {
+		n++
+	}
+	return n, it.Close()
+}
+
+// ScanRecords calls fn for up to max stored killmails with an ID above
+// after, in ID order, with where each came from. The record is valid only
+// during the call. last is the last ID seen; scanned is 0 at the end.
+func (s *Store) ScanRecords(after int64, max int, fn func(id int64, src Source, rec []byte) error) (last int64, scanned int, err error) {
+	it, err := s.db.NewIter(prefixBounds([]byte{prefixKillmail}))
+	if err != nil {
+		return after, 0, err
+	}
+	defer it.Close()
+	last = after
+	for ok := it.SeekGE(killmailKey(after + 1)); ok && scanned < max; ok = it.Next() {
+		k := it.Key()
+		if len(k) != 9 {
+			continue
+		}
+		id := int64(binary.BigEndian.Uint64(k[1:]))
+		rec, src, err := decodeRecord(it.Value())
+		if err != nil {
+			return last, scanned, err
+		}
+		if err := fn(id, src, rec); err != nil {
+			return last, scanned, err
+		}
+		last = id
+		scanned++
+	}
+	return last, scanned, it.Error()
+}
+
+// PendingValues returns up to limit killmail IDs waiting for values.
+func (s *Store) PendingValues(limit int) ([]int64, error) {
+	it, err := s.db.NewIter(prefixBounds([]byte{prefixPending}))
+	if err != nil {
+		return nil, err
+	}
+	defer it.Close()
+	var out []int64
+	for it.First(); it.Valid() && len(out) < limit; it.Next() {
+		if k := it.Key(); len(k) == 9 {
+			out = append(out, int64(binary.BigEndian.Uint64(k[1:])))
+		}
+	}
+	return out, it.Error()
+}
+
+// Computed is a killmail rewritten with values. A nil Record only clears
+// its pending mark.
+type Computed struct {
+	ID     int64
+	Record []byte
+}
+
+// PutComputed stores rewritten archived killmails and clears their pending
+// marks, with the walk's position when st is set. A killmail whose stored
+// copy no longer comes from the archive (the live feed or its backfill
+// replaced it meanwhile) keeps that copy.
+func (s *Store) PutComputed(items []Computed, st *ValuesState) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	b := s.db.NewBatch()
+	defer b.Close()
+	for _, c := range items {
+		if c.Record != nil {
+			src, known, err := s.source(c.ID)
+			if err != nil {
+				return err
+			}
+			if known && src == SourceHistory {
+				b.Set(killmailKey(c.ID), encodeRecord(SourceHistory, c.Record), nil)
+			}
+		}
+		b.Delete(pendingKey(c.ID), nil)
+	}
+	opt := pebble.NoSync
+	if st != nil {
+		b.Set(keyValues, valuesValue(*st), nil)
+		if st.Done {
+			opt = pebble.Sync
+		}
+	}
+	return b.Commit(opt)
+}
+
+func priceKey(typeID int32) []byte {
+	k := make([]byte, 5)
+	k[0] = prefixPrice
+	binary.BigEndian.PutUint32(k[1:], uint32(typeID))
+	return k
+}
+
+func pendingKey(id int64) []byte {
+	k := make([]byte, 9)
+	k[0] = prefixPending
+	binary.BigEndian.PutUint64(k[1:], uint64(id))
+	return k
+}

@@ -226,3 +226,53 @@ func TestIndexVersion(t *testing.T) {
 		t.Fatalf("rebuilt: %s", got)
 	}
 }
+
+func TestComputedValues(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	s.PutHistory([]Killmail{km(1, 20200101, `{"hash":"a"}`), km(2, 20200101, `{"hash":"b"}`), km(3, 20200102, `{"hash":"c"}`)})
+	if ids, err := s.PendingValues(10); err != nil || fmt.Sprint(ids) != "[1 2 3]" {
+		t.Fatalf("pending: %v %v", ids, err)
+	}
+	// The live feed replaces 2 meanwhile: its copy stays.
+	s.PutLive(km(2, 20200101, `{"hash":"b","totalValue":5}`), 1, 1, 2)
+	err := s.PutComputed([]Computed{
+		{ID: 1, Record: []byte(`{"killmail_id":1,"zkb":{"hash":"a","totalValue":1,"computed":true}}`)},
+		{ID: 2, Record: []byte(`{"killmail_id":2,"zkb":{"hash":"b","totalValue":99,"computed":true}}`)},
+	}, &ValuesState{After: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rec, src := get(t, s, 1); src != SourceHistory || rec != `{"killmail_id":1,"zkb":{"hash":"a","totalValue":1,"computed":true}}` {
+		t.Fatalf("1: %s %v", rec, src)
+	}
+	if rec, src := get(t, s, 2); src != SourceLive || rec != `{"killmail_id":2,"zkb":{"hash":"b","totalValue":5}}` {
+		t.Fatalf("live copy replaced: %s %v", rec, src)
+	}
+	if ids, _ := s.PendingValues(10); fmt.Sprint(ids) != "[3]" {
+		t.Fatalf("pending after: %v", ids)
+	}
+	var seen []string
+	last, n, err := s.ScanRecords(0, 2, func(id int64, src Source, rec []byte) error {
+		seen = append(seen, fmt.Sprintf("%d:%v", id, src))
+		return nil
+	})
+	if err != nil || last != 2 || n != 2 || fmt.Sprint(seen) != "[1:history 2:live]" {
+		t.Fatalf("scan: %v %d %d %v", seen, last, n, err)
+	}
+	if err := s.PutPrice(34, []byte{1, 2, 3}); err != nil {
+		t.Fatal(err)
+	}
+	if b, ok, _ := s.Price(34); !ok || len(b) != 3 {
+		t.Fatalf("price: %v %v", b, ok)
+	}
+	if n, _ := s.PriceCount(); n != 1 {
+		t.Fatalf("price count %d", n)
+	}
+	s.Close()
+	s = open(t, dir)
+	defer s.Close()
+	if st, err := s.ValuesState(); err != nil || st.After != 2 || st.Done {
+		t.Fatalf("state after reopen: %+v %v", st, err)
+	}
+}
