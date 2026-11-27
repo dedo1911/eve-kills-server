@@ -17,6 +17,8 @@
 //	r <day:4> <kind:1> <entity:4>          one day's kills, losses and ISK, kept 100 days
 //	u <kind:1> <entity:4> <ship:4>         kills and losses by ship type
 //	y <kind:1> <entity:4> <system:4>       kills and losses by solar system
+//	w <kind:1> <entity:4> <character:4>    a corporation's or alliance's members: their
+//	                                       kills, losses and ISK while in it
 //
 // Values are zigzag varints, summed element by element.
 package stats
@@ -48,6 +50,7 @@ const (
 	PrefixRecent  = 'r'
 	PrefixShips   = 'u'
 	PrefixSystems = 'y'
+	PrefixMembers = 'w'
 )
 
 // Totals fields.
@@ -159,9 +162,9 @@ func RecentKey(day killmail.Day, kind byte, entity int64) []byte {
 	return k
 }
 
-// ShipsPrefix and SystemsPrefix are the key prefixes of an entity's lists.
-func ShipsPrefix(kind byte, entity int64) []byte   { return entityKey(PrefixShips, kind, entity) }
-func SystemsPrefix(kind byte, entity int64) []byte { return entityKey(PrefixSystems, kind, entity) }
+// ListPrefix is the key prefix of one of an entity's lists (PrefixShips,
+// PrefixSystems, PrefixMembers).
+func ListPrefix(list, kind byte, entity int64) []byte { return entityKey(list, kind, entity) }
 
 // record is what a contribution reads of a stored killmail.
 type record struct {
@@ -259,6 +262,28 @@ func Contribution(rec []byte, sign int64, recentFrom killmail.Day, add func(key,
 			}
 		}
 	}
+	// The members of the corporations and alliances that killed.
+	members := map[[3]int64]bool{}
+	for _, a := range r.Attackers {
+		if a.Character <= 0 || a.Character > math.MaxUint32 {
+			continue
+		}
+		for kind, id := range map[byte]int64{Corporation: a.Corporation, Alliance: a.Alliance} {
+			k := [3]int64{int64(kind), id, a.Character}
+			if id <= 0 || id > math.MaxUint32 || members[k] {
+				continue
+			}
+			members[k] = true
+			add(entityKey(PrefixMembers, kind, id, uint32(a.Character)), Encode([]int64{sign, 0, sign * isk, 0}))
+		}
+	}
+	if c := r.Victim.Character; c > 0 && c <= math.MaxUint32 {
+		for kind, id := range map[byte]int64{Corporation: r.Victim.Corporation, Alliance: r.Victim.Alliance} {
+			if id > 0 && id <= math.MaxUint32 {
+				add(entityKey(PrefixMembers, kind, id, uint32(c)), Encode([]int64{0, sign, 0, sign * isk}))
+			}
+		}
+	}
 
 	// Who died.
 	for kind, id := range [4]int64{0, r.Victim.Character, r.Victim.Corporation, r.Victim.Alliance} {
@@ -289,11 +314,13 @@ func RecentFrom(now time.Time) killmail.Day {
 	return killmail.DayOf(now.AddDate(0, 0, -(RecentDays - 1)))
 }
 
-// Top is one row of a most-used list.
+// Top is one row of a list: for members also the ISK, in cents.
 type Top struct {
-	ID     int64
-	Kills  int64
-	Losses int64
+	ID           int64
+	Kills        int64
+	Losses       int64
+	ISKDestroyed int64
+	ISKLost      int64
 }
 
 // TopOf keeps the n rows with the most kills (then losses) of a list,
@@ -308,11 +335,11 @@ type TopList struct {
 
 // Add considers one row.
 func (l *TopList) Add(key, value []byte) error {
-	v, err := Decode(value, 2)
+	v, err := Decode(value, 4)
 	if err != nil {
 		return err
 	}
-	row := Top{ID: int64(binary.BigEndian.Uint32(key[len(key)-4:])), Kills: v[0], Losses: v[1]}
+	row := Top{ID: int64(binary.BigEndian.Uint32(key[len(key)-4:])), Kills: v[0], Losses: v[1], ISKDestroyed: v[2], ISKLost: v[3]}
 	if row.Kills <= 0 && row.Losses <= 0 {
 		return nil
 	}
@@ -347,5 +374,5 @@ func (l *TopList) Rows() []Top { return l.rows }
 
 // IsStatsKey reports whether a key belongs to the statistics.
 func IsStatsKey(k []byte) bool {
-	return len(k) > 0 && bytes.IndexByte([]byte{PrefixTotals, PrefixRecent, PrefixShips, PrefixSystems}, k[0]) >= 0
+	return len(k) > 0 && bytes.IndexByte([]byte{PrefixTotals, PrefixRecent, PrefixShips, PrefixSystems, PrefixMembers}, k[0]) >= 0
 }

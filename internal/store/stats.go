@@ -30,7 +30,9 @@ const prefixCounted = 'x'
 
 // statsVersion is the layout of the statistics. Open drops statistics of
 // another version and the backfill counts everything again.
-const statsVersion = 1
+//
+// 2: the members of corporations and alliances (w keys).
+const statsVersion = 2
 
 var keyStats = []byte("m stats")
 
@@ -60,7 +62,7 @@ func (s *Store) openStats() error {
 	}
 	b := s.db.NewBatch()
 	defer b.Close()
-	for _, p := range []byte{stats.PrefixTotals, stats.PrefixRecent, stats.PrefixShips, stats.PrefixSystems, prefixCounted} {
+	for _, p := range []byte{stats.PrefixTotals, stats.PrefixRecent, stats.PrefixShips, stats.PrefixSystems, stats.PrefixMembers, prefixCounted} {
 		if err := b.DeleteRange([]byte{p}, []byte{p + 1}, nil); err != nil {
 			return err
 		}
@@ -245,15 +247,11 @@ func (s *Store) StatsRecent(kind byte, entity int64, from, to time.Time) ([]int6
 	return out, nil
 }
 
-// StatsTop returns an entity's n most used ships (prefix stats.PrefixShips)
-// or systems (stats.PrefixSystems).
-func (s *Store) StatsTop(prefix, kind byte, entity int64, n int) ([]stats.Top, error) {
-	var p []byte
-	if prefix == stats.PrefixShips {
-		p = stats.ShipsPrefix(kind, entity)
-	} else {
-		p = stats.SystemsPrefix(kind, entity)
-	}
+// StatsTop returns the n first rows, by kills then losses, of one of an
+// entity's lists: stats.PrefixShips, stats.PrefixSystems or
+// stats.PrefixMembers.
+func (s *Store) StatsTop(list, kind byte, entity int64, n int) ([]stats.Top, error) {
+	p := stats.ListPrefix(list, kind, entity)
 	it, err := s.db.NewIter(prefixBounds(p))
 	if err != nil {
 		return nil, err

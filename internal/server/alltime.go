@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"math"
 	"net/http"
@@ -8,8 +9,19 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dedo1911/eve-kills-server/internal/names"
 	"github.com/dedo1911/eve-kills-server/internal/stats"
 )
+
+// Namer names the IDs of the lists; without one they carry IDs only.
+type Namer interface {
+	Entities(ctx context.Context, ids []int64) map[int64]names.Entity
+	Types(ctx context.Context, ids []int64) map[int64]string
+}
+
+// nameTimeout bounds the name lookups of one answer: past it the names
+// not cached are left out.
+const nameTimeout = 2 * time.Second
 
 // recentDays is the window of recentStats.
 const recentDays = 90
@@ -24,16 +36,28 @@ func (s *Server) alltimeRoutes() {
 	}
 }
 
+// The rows of the lists, with eve-kill's field names.
 type topShip struct {
-	Ship   int64 `json:"ship_type_id"`
-	Kills  int64 `json:"kills"`
-	Losses int64 `json:"losses"`
+	Kills  int64  `json:"kills"`
+	Losses int64  `json:"losses"`
+	Name   string `json:"ship_name,omitempty"`
+	Ship   int64  `json:"ship_type_id"`
 }
 
 type topSystem struct {
-	System int64 `json:"solar_system_id"`
-	Kills  int64 `json:"kills"`
-	Losses int64 `json:"losses"`
+	Kills  int64  `json:"kills"`
+	Losses int64  `json:"losses"`
+	System int64  `json:"solar_system_id"`
+	Name   string `json:"system_name,omitempty"`
+}
+
+type topMember struct {
+	Character    int64   `json:"character_id"`
+	ISKDestroyed float64 `json:"isk_destroyed"`
+	ISKLost      float64 `json:"isk_lost"`
+	Kills        int64   `json:"kills"`
+	Losses       int64   `json:"losses"`
+	Name         string  `json:"name,omitempty"`
 }
 
 type recentStats struct {
@@ -46,7 +70,7 @@ type recentStats struct {
 
 // alltimeStats is one entity's statistics. The ID field's name depends on
 // the kind, so the struct is written as a map.
-func (s *Server) alltimeStats(e entityKind, id int64, lists bool) (map[string]any, error) {
+func (s *Server) alltimeStats(ctx context.Context, e entityKind, id int64, lists bool) (map[string]any, error) {
 	t, _, err := s.store.StatsTotals(byte(e.kind), id)
 	if err != nil {
 		return nil, err
@@ -78,25 +102,63 @@ func (s *Server) alltimeStats(e entityKind, id int64, lists bool) (map[string]an
 		},
 	}
 	if lists {
-		ships, err := s.store.StatsTop(stats.PrefixShips, byte(e.kind), id, 10)
-		if err != nil {
+		if err := s.addLists(ctx, out, e, id); err != nil {
 			return nil, err
 		}
-		systems, err := s.store.StatsTop(stats.PrefixSystems, byte(e.kind), id, 10)
-		if err != nil {
-			return nil, err
-		}
-		ts := make([]topShip, len(ships))
-		for i, r := range ships {
-			ts[i] = topShip{r.ID, r.Kills, r.Losses}
-		}
-		sy := make([]topSystem, len(systems))
-		for i, r := range systems {
-			sy[i] = topSystem{r.ID, r.Kills, r.Losses}
-		}
-		out["topShips"], out["topSystems"] = ts, sy
 	}
 	return out, nil
+}
+
+// addLists adds the ten most used ships and systems, and for a
+// corporation or an alliance its ten members with the most kills while in
+// it, named when the Namer can.
+func (s *Server) addLists(ctx context.Context, out map[string]any, e entityKind, id int64) error {
+	ships, err := s.store.StatsTop(stats.PrefixShips, byte(e.kind), id, 10)
+	if err != nil {
+		return err
+	}
+	systems, err := s.store.StatsTop(stats.PrefixSystems, byte(e.kind), id, 10)
+	if err != nil {
+		return err
+	}
+	var members []stats.Top
+	if e.kind != 1 { // corporations and alliances
+		if members, err = s.store.StatsTop(stats.PrefixMembers, byte(e.kind), id, 10); err != nil {
+			return err
+		}
+	}
+	shipNames, entities := map[int64]string{}, map[int64]names.Entity{}
+	if s.names != nil {
+		ctx, cancel := context.WithTimeout(ctx, nameTimeout)
+		defer cancel()
+		var typeIDs, entityIDs []int64
+		for _, r := range ships {
+			typeIDs = append(typeIDs, r.ID)
+		}
+		for _, r := range append(append([]stats.Top(nil), systems...), members...) {
+			entityIDs = append(entityIDs, r.ID)
+		}
+		shipNames = s.names.Types(ctx, typeIDs)
+		entities = s.names.Entities(ctx, entityIDs)
+	}
+	ts := make([]topShip, len(ships))
+	for i, r := range ships {
+		ts[i] = topShip{Kills: r.Kills, Losses: r.Losses, Ship: r.ID, Name: shipNames[r.ID]}
+	}
+	sy := make([]topSystem, len(systems))
+	for i, r := range systems {
+		sy[i] = topSystem{Kills: r.Kills, Losses: r.Losses, System: r.ID, Name: entities[r.ID].Name}
+	}
+	out["topShips"], out["topSystems"] = ts, sy
+	if e.kind != 1 {
+		tm := make([]topMember, len(members))
+		for i, r := range members {
+			tm[i] = topMember{Character: r.ID, Kills: r.Kills, Losses: r.Losses, Name: entities[r.ID].Name,
+				ISKDestroyed: float64(r.ISKDestroyed) / 100, ISKLost: float64(r.ISKLost) / 100}
+		}
+		out["topMembers"] = tm
+	}
+	return nil
 }
 
 // percent is a/(a+b) in whole percent, 0 with nothing.
@@ -129,7 +191,7 @@ func (s *Server) alltime(e entityKind) http.HandlerFunc {
 		if !ok {
 			return
 		}
-		out, err := s.alltimeStats(e, id, true)
+		out, err := s.alltimeStats(r.Context(), e, id, true)
 		if err != nil {
 			s.fail(w, r, err)
 			return
@@ -181,7 +243,7 @@ func (s *Server) alltimeBatch(e entityKind) http.HandlerFunc {
 				writeError(w, http.StatusBadRequest, "bad id "+strconv.FormatInt(id, 10))
 				return
 			}
-			st, err := s.alltimeStats(e, id, false)
+			st, err := s.alltimeStats(r.Context(), e, id, false)
 			if err != nil {
 				s.fail(w, r, err)
 				return

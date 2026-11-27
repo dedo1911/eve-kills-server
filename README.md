@@ -123,11 +123,15 @@ The seven `/v1/characters/` routes also answer under `/v1/corporations/` and
   `period: "alltime"`, `kills`, `losses`, `isk_destroyed`, `isk_lost`,
   `efficiency` and `isk_efficiency` (whole percent), `damage_dealt`,
   `damage_taken`, `final_blows`, `solo_kills`, `npc_losses`, `points`, the ten
-  most used ships and systems as `topShips` and `topSystems` (IDs with kills
-  and losses; names are left to the client's SDE), and `recentStats`, the
-  kills, losses and ISK of the last 90 days. A corporation or an alliance
-  counts a killmail once however many members were on it, with all their
-  damage. `complete` is false until the history import, the value pass and
+  most used ships and systems as `topShips` and `topSystems` (with kills,
+  losses and `ship_name` / `system_name`), for a corporation or an alliance
+  `topMembers`, its ten members with the most kills while in it (with their
+  losses, ISK and `name`; eve-kill ranks members by their whole career
+  instead), and `recentStats`, the kills, losses and ISK of the last 90 days.
+  Names come from the names cache of the compatible API (ESI's
+  `/universe/names`, the SDE for ships); one not cached within two seconds is
+  left out. A corporation or an alliance counts a killmail once however many
+  members were on it, with all their damage. `complete` is false until the history import, the value pass and
   the stats backfill are done. The numbers come from zKillboard's whole
   archive, so they are higher than eve-kill's: for one character checked,
   58,363 kills against eve-kill's 55,669.
@@ -408,6 +412,7 @@ t <kind:1> <entity:4>              statistics totals, a merge of zigzag varints
 r <day:4> <kind:1> <entity:4>      one day's kills, losses and ISK, kept 100 days
 u <kind:1> <entity:4> <ship:4>     kills and losses by ship type
 y <kind:1> <entity:4> <system:4>   kills and losses by solar system
+w <kind:1> <entity:4> <char:4>     a corporation's or alliance's member: kills, losses, ISK
 x <id:8>            killmail counted in the statistics ahead of their backfill, empty value
 m stats             statistics version, done flag and backfill position
 ```
@@ -440,7 +445,7 @@ in November 2026:
 | WAL, fixed | about 250 MB |
 | growth | about 1.6 GB a year (5 to 6 million killmails) |
 | participant index | at most about 6 GB |
-| statistics | at most about 3.3 GB |
+| statistics | at most about 4 GB |
 
 The index was measured on two days (10 June 2025 and 18 November 2026,
 28,000 killmails): 4 to 6 characters a killmail, 50 bytes a killmail for
@@ -451,8 +456,10 @@ entity sit closer together and compress better.
 The statistics were measured on 28 consecutive days of June 2025 (483,000
 killmails): 3.7 bytes a killmail for the totals, 11.7 for the ships and
 18.4 for the systems, all three falling as the period grows (15.3, 28.0 and
-28.5 on one day), because the same entities come back. 33.8 bytes a
-killmail over the whole archive is the upper bound above.
+28.5 on one day), because the same entities come back. The members of
+corporations and alliances add 8.4 bytes a killmail on seven days, where
+the ships take 18.1. About 40 bytes a killmail over the whole archive is
+the upper bound above.
 
 The same killmails measured in other shapes, for comparison:
 

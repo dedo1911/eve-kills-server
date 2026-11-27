@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus"
 
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
+	"github.com/dedo1911/eve-kills-server/internal/names"
 	"github.com/dedo1911/eve-kills-server/internal/store"
 )
 
@@ -195,4 +197,38 @@ func TestAlltimeStats(t *testing.T) {
 		t.Fatal("the batch carries lists")
 	}
 	_ = st
+}
+
+type fakeNamer struct{}
+
+func (fakeNamer) Entities(_ context.Context, ids []int64) map[int64]names.Entity {
+	out := map[int64]names.Entity{}
+	for _, id := range ids {
+		out[id] = names.Entity{Name: fmt.Sprintf("name-%d", id)}
+	}
+	return out
+}
+
+func (fakeNamer) Types(_ context.Context, ids []int64) map[int64]string { return map[int64]string{} }
+
+func TestAlltimeMembers(t *testing.T) {
+	_, st := setupFights(t)
+	srv := New(Options{Store: st, Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Registry: prometheus.NewRegistry(), Names: fakeNamer{}})
+	ts := httptest.NewServer(srv)
+	defer ts.Close()
+	_, body := get(t, ts.URL+"/v1/corporations/10/stats/alltime")
+	var got struct {
+		TopMembers []map[string]any `json:"topMembers"`
+	}
+	if err := json.Unmarshal([]byte(body), &got); err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(got.TopMembers)
+	if string(b) != `[{"character_id":1,"isk_destroyed":0,"isk_lost":0,"kills":2,"losses":1,"name":"name-1"},{"character_id":3,"isk_destroyed":0,"isk_lost":0,"kills":1,"losses":0,"name":"name-3"}]` {
+		t.Fatalf("topMembers: %s", b)
+	}
+	// A character has no members.
+	if _, body := get(t, ts.URL+"/v1/characters/1/stats/alltime"); strings.Contains(body, "topMembers") {
+		t.Fatalf("character with members: %s", body)
+	}
 }

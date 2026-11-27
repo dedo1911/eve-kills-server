@@ -39,6 +39,8 @@ type Options struct {
 	MaxBatch int
 	// Status, when set, adds the ingest state to /v1/meta.
 	Status func() any
+	// Names, when set, names the lists of /stats/alltime.
+	Names Namer
 }
 
 // Server is the HTTP API.
@@ -48,6 +50,7 @@ type Server struct {
 	version  string
 	maxBatch int
 	status   func() any
+	names    Namer
 	mux      *http.ServeMux
 	metrics  *metrics
 }
@@ -69,6 +72,7 @@ func New(o Options) *Server {
 		version:  o.Version,
 		maxBatch: o.MaxBatch,
 		status:   o.Status,
+		names:    o.Names,
 		mux:      http.NewServeMux(),
 		metrics:  newMetrics(o.Registry, o.Store),
 	}

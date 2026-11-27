@@ -155,7 +155,15 @@ func run() error {
 		return false
 	}
 
+	// Names for the compatible API and the lists of /stats/alltime.
+	resolver := &names.Resolver{
+		Store: st, ESI: *esiURL, SDE: *sdeURL, UserAgent: *userAgent,
+		Log: log.With("component", "names"), Limiter: rate.NewLimiter(rate.Limit(*esiRate), 1),
+		Metrics: names.NewMetrics(reg),
+	}
+
 	srv := server.New(server.Options{
+		Names:    resolver,
 		Store:    st,
 		Logger:   log,
 		Registry: reg,
@@ -256,11 +264,6 @@ func run() error {
 	// only reaches LISTEN_ADDR.
 	var compatSrv *http.Server
 	if *compatAddr != "" {
-		resolver := &names.Resolver{
-			Store: st, ESI: *esiURL, SDE: *sdeURL, UserAgent: *userAgent,
-			Log: log.With("component", "names"), Limiter: rate.NewLimiter(rate.Limit(*esiRate), 1),
-			Metrics: names.NewMetrics(reg),
-		}
 		wm := wk.NewMetrics(reg)
 		shaper := &wk.Shaper{Names: resolver}
 		hub := &wk.Hub{Store: st, Shaper: shaper, Log: log.With("component", "compat"), Metrics: wm}

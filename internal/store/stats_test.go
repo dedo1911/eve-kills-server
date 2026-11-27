@@ -57,13 +57,13 @@ func TestStats(t *testing.T) {
 		t.Fatalf("alliance 100: %s", got)
 	}
 	ships, _ := s.StatsTop(stats.PrefixShips, stats.Corporation, 20, 10)
-	if fmt.Sprint(ships) != "[{587 2 0} {16242 2 0}]" {
+	if fmt.Sprint(ships) != "[{587 2 0 0 0} {16242 2 0 0 0}]" {
 		t.Fatalf("corporation ships: %v", ships)
 	}
-	if lost, _ := s.StatsTop(stats.PrefixShips, stats.Character, 1, 10); fmt.Sprint(lost) != "[{587 0 2}]" {
+	if lost, _ := s.StatsTop(stats.PrefixShips, stats.Character, 1, 10); fmt.Sprint(lost) != "[{587 0 2 0 0}]" {
 		t.Fatalf("victim ships: %v", lost)
 	}
-	if sys, _ := s.StatsTop(stats.PrefixSystems, stats.Character, 3, 10); fmt.Sprint(sys) != "[{30000142 2 0}]" {
+	if sys, _ := s.StatsTop(stats.PrefixSystems, stats.Character, 3, 10); fmt.Sprint(sys) != "[{30000142 2 0 0 0}]" {
 		t.Fatalf("systems: %v", sys)
 	}
 	if rec, _ := s.StatsRecent(stats.Character, 1, now.AddDate(0, 0, -89), now); fmt.Sprint(rec) != "[0 2 0 100050]" {
@@ -83,6 +83,13 @@ func TestStats(t *testing.T) {
 	s.PutLive(statKill(t, 10, today, `{"hash":"a","totalValue":2500,"points":3,"npc":false,"solo":true}`), 3, 3, 4)
 	if got := fmt.Sprint(totals(t, s, stats.Character, 1)); got != "[0 2 0 350050 0 800 0 0 0 0]" {
 		t.Fatalf("after the live copy: %s", got)
+	}
+	// Members: what each did while in the corporation.
+	if m, _ := s.StatsTop(stats.PrefixMembers, stats.Corporation, 20, 10); fmt.Sprint(m) != "[{2 2 0 350050 0} {3 2 0 350050 0}]" {
+		t.Fatalf("corporation 20 members: %v", m)
+	}
+	if m, _ := s.StatsTop(stats.PrefixMembers, stats.Alliance, 100, 10); fmt.Sprint(m) != "[{1 0 2 0 350050}]" {
+		t.Fatalf("alliance 100 members: %v", m)
 	}
 }
 
