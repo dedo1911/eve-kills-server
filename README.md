@@ -64,10 +64,14 @@ GET  /v1/characters/{id}/killmails       JSON Lines: a character's kills and los
 GET  /v1/characters/{id}/stats           how many kills and losses
 GET  /v1/characters/stats?ids=1,2,3      the same for up to 100 characters, each and in total
 POST /v1/characters/stats                same, body {"ids": [...], "from": "YYYYMMDD", "to": "YYYYMMDD"}
+GET  /v1/characters/{id}/stats/alltime   all-time statistics, in eve-kill's shape
+GET  /v1/characters/stats/alltime?ids=   the same for up to 100 characters, without the lists
+POST /v1/characters/stats/alltime        same, body {"ids": [...]}
 GET  /healthz                            ok while the server runs
 ```
 
-The last four also answer under `/v1/corporations/` and `/v1/alliances/`.
+The seven `/v1/characters/` routes also answer under `/v1/corporations/` and
+`/v1/alliances/`.
 
 - **By ID.** An unknown or badly written ID (`0123`) is a 404 with
   `{"error": "..."}`. `/api/killID/{id}/` answers 200 with `[]` instead, as
@@ -112,6 +116,21 @@ The last four also answer under `/v1/corporations/` and `/v1/alliances/`.
   archive is fully imported and indexed, `X-Complete` (or `complete` in the
   stats) is `false` and the answers can miss older killmails. NPCs and
   factions are not indexed.
+- **All-time statistics.** `/stats/alltime` answers like eve-kill's
+  `/characters/{id}/stats?type=alltime` (and `/corporations/{id}/stats/alltime`,
+  `/alliances/{id}/stats/alltime`), so a client of eve-kill switches by
+  changing the base URL: `character_id` (or `corporation_id`, `alliance_id`),
+  `period: "alltime"`, `kills`, `losses`, `isk_destroyed`, `isk_lost`,
+  `efficiency` and `isk_efficiency` (whole percent), `damage_dealt`,
+  `damage_taken`, `final_blows`, `solo_kills`, `npc_losses`, `points`, the ten
+  most used ships and systems as `topShips` and `topSystems` (IDs with kills
+  and losses; names are left to the client's SDE), and `recentStats`, the
+  kills, losses and ISK of the last 90 days. A corporation or an alliance
+  counts a killmail once however many members were on it, with all their
+  damage. `complete` is false until the history import, the value pass and
+  the stats backfill are done. The numbers come from zKillboard's whole
+  archive, so they are higher than eve-kill's: for one character checked,
+  58,363 kills against eve-kill's 55,669.
 - **Health.** `/healthz` answers `ok` on this port too, for checks through
   the Service or the public route; the kubelet asks `ADMIN_ADDR`.
 
@@ -323,6 +342,18 @@ marked pending by the history import and computed two days after their
 kill, once their prices are in zKillboard's history. A new `valuesVersion`
 in the code starts the walk over.
 
+**Statistics** ([internal/stats](internal/stats),
+[internal/store/stats.go](internal/store/stats.go)). Every number of
+`/stats/alltime` is a sum, so every killmail stored adds to them with Pebble
+merge operands in the same batch: no read, nothing lost in a crash. Storing a
+killmail again (the live feed's copy, or the archive's with values) takes
+the old copy's contribution back and adds the new one's. The killmails
+stored before the statistics existed are counted by a backfill that walks
+them in ID order once the value pass is done, so the archive is counted
+with its values; a killmail stored meanwhile carries an `x` mark and is
+skipped, which is what keeps it from being counted twice. The recent days
+are kept for 100 days and pruned daily.
+
 ### First start
 
 On an empty database the live feed starts at the head (`LIVE_START=latest`)
@@ -373,7 +404,18 @@ m index             index layout version, done flag and backfill position
 p <type:4>          zKillboard's price history of a type: fetch time, current price, days, prices
 v <id:8>            archived killmail waiting for its values, empty value
 m values            value pass version, done flag and walk position
+t <kind:1> <entity:4>              statistics totals, a merge of zigzag varints
+r <day:4> <kind:1> <entity:4>      one day's kills, losses and ISK, kept 100 days
+u <kind:1> <entity:4> <ship:4>     kills and losses by ship type
+y <kind:1> <entity:4> <system:4>   kills and losses by solar system
+x <id:8>            killmail counted in the statistics ahead of their backfill, empty value
+m stats             statistics version, done flag and backfill position
 ```
+
+The merge operator sums the values element by element. Pebble records the
+merger's name in the database and refuses another, and this database was
+created with the default, so the summing merger carries the default's name,
+`pebble.concatenate`; nothing was merged before it existed.
 
 Under one entity and role the index keys sort by day and then by ID, so a
 period is one range and the newest killmails are at its end. A list or a
@@ -398,12 +440,19 @@ in November 2026:
 | WAL, fixed | about 250 MB |
 | growth | about 1.6 GB a year (5 to 6 million killmails) |
 | participant index | at most about 6 GB |
+| statistics | at most about 3.3 GB |
 
 The index was measured on two days (10 June 2025 and 18 November 2026,
 28,000 killmails): 4 to 6 characters a killmail, 50 bytes a killmail for
 the characters and 63 with corporations and alliances, against 318 for the
 records. That is an upper bound: over the whole archive the keys of one
 entity sit closer together and compress better.
+
+The statistics were measured on 28 consecutive days of June 2025 (483,000
+killmails): 3.7 bytes a killmail for the totals, 11.7 for the ships and
+18.4 for the systems, all three falling as the period grows (15.3, 28.0 and
+28.5 on one day), because the same entities come back. 33.8 bytes a
+killmail over the whole archive is the upper bound above.
 
 The same killmails measured in other shapes, for comparison:
 
@@ -521,6 +570,9 @@ On `ADMIN_ADDR`, `/metrics`:
   `evekills_values_walk_target_killmail_id`, `evekills_values_complete`: the value pass
 - `evekills_prices_types`, `evekills_prices_requests_total{code}`, `evekills_prices_blocked`:
   zKillboard's price histories
+- `evekills_stats_complete`, `evekills_stats_backfill_after_killmail_id`,
+  `evekills_stats_backfill_target_killmail_id`, `evekills_stats_backfill_killmails_total`:
+  the backfill of the statistics
 - `evekills_compat_connections{kind=sse|v1|v2}`, `evekills_compat_killmails_sent_total{kind}`,
   `evekills_compat_preloads_total`, `evekills_compat_dropped_subscribers_total`,
   `evekills_compat_frames_total{event}`, `evekills_compat_killmail_lookups_total{result}`

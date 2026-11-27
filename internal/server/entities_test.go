@@ -163,3 +163,36 @@ func TestHealthz(t *testing.T) {
 		t.Fatalf("healthz: %d %q %q", resp.StatusCode, body, resp.Header.Get("Cache-Control"))
 	}
 }
+
+func TestAlltimeStats(t *testing.T) {
+	ts, st := setupFights(t)
+	resp, body := get(t, ts.URL+"/v1/characters/1/stats/alltime")
+	var got map[string]any
+	if err := json.Unmarshal([]byte(body), &got); err != nil || resp.StatusCode != 200 {
+		t.Fatalf("alltime: %d %s", resp.StatusCode, body)
+	}
+	for k, want := range map[string]any{"character_id": 1.0, "period": "alltime", "kills": 2.0, "losses": 1.0,
+		"efficiency": 67.0, "final_blows": 0.0, "complete": false} {
+		if got[k] != want {
+			t.Errorf("%s = %v, want %v", k, got[k], want)
+		}
+	}
+	if _, ok := got["topShips"].([]any); !ok {
+		t.Errorf("topShips: %v", got["topShips"])
+	}
+	if rs, ok := got["recentStats"].(map[string]any); !ok || rs["days"] != 90.0 {
+		t.Errorf("recentStats: %v", got["recentStats"])
+	}
+	_, body = get(t, ts.URL+"/v1/corporations/stats/alltime?ids=10,20")
+	var batch struct {
+		IDs map[string]map[string]any `json:"ids"`
+	}
+	json.Unmarshal([]byte(body), &batch)
+	if batch.IDs["10"]["kills"] != 2.0 || batch.IDs["20"]["losses"] != 2.0 || batch.IDs["10"]["corporation_id"] != 10.0 {
+		t.Fatalf("batch: %s", body)
+	}
+	if _, lists := batch.IDs["10"]["topShips"]; lists {
+		t.Fatal("the batch carries lists")
+	}
+	_ = st
+}

@@ -220,6 +220,12 @@ ts(16, 8, "Values computed", "Archived killmails rewritten with values per secon
     target(f"sum by (code) ({rate('evekills_prices_requests_total')})", "prices {{code}}", "B")],
    "short", h=4)
 y[0] += 4
+gauge(0, 8, "Statistics by replica", "How far the backfill of the statistics per character, corporation "
+      "and alliance has got, by killmail ID, per replica. It starts once the value pass is done; killmails "
+      "stored meanwhile are counted as they come.",
+      f"({m('evekills_stats_complete')} == 1) or on (pod) clamp_max({m('evekills_stats_backfill_after_killmail_id')}"
+      f" / on (pod) {m('evekills_stats_backfill_target_killmail_id')}, 1)")
+y[0] += 4
 
 # Live feed
 row("Live feed")

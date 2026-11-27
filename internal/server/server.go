@@ -85,6 +85,7 @@ func New(o Options) *Server {
 	s.handle("GET /api/killID/{id}/{$}", "zkill_killid", s.zkillKillID)
 	s.handle("GET /api/killID/{id}", "zkill_killid", s.zkillKillID)
 	s.entityRoutes()
+	s.alltimeRoutes()
 	// For checks from outside the pod (the kubelet uses ADMIN_ADDR).
 	s.handle("GET /healthz", "healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

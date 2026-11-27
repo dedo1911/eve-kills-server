@@ -39,6 +39,13 @@ POST /v1/characters/stats             same, body {"ids": [1, 2], "from": "YYYYMM
                                       (also under /v1/corporations and /v1/alliances)
                                       X-Complete, or "complete", is false until the
                                       archive is fully imported and indexed
+GET  /v1/characters/{id}/stats/alltime
+                                      all-time statistics in eve-kill's shape: kills, losses,
+                                      ISK, damage, final blows, solo, NPC losses, points,
+                                      topShips, topSystems, recentStats (90 days)
+GET  /v1/characters/stats/alltime?ids=1,2
+                                      the same for up to 100 IDs, without the lists
+                                      (also POST, and under /v1/corporations and /v1/alliances)
 GET  /healthz                         ok while the server runs
 GET  /ephemeral/sequence.json         R2Z2-compatible: the newest sequence stored
 GET  /ephemeral/{seq}.json            R2Z2-compatible: one file of the feed, as R2Z2 serves it,

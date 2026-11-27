@@ -187,7 +187,12 @@ func run() error {
 					valuesState["walk_after_killmail_id"] = vst.After
 				}
 			}
-			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "values": valuesState}
+			sst := st.StatsState()
+			statsState := map[string]any{"complete": sst.Done}
+			if !sst.Done {
+				statsState["backfill_after_killmail_id"] = sst.After
+			}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "values": valuesState, "stats": statsState}
 			if until := client.BlockedUntil(); !until.IsZero() {
 				out["r2z2_blocked_until"] = until.UTC()
 			}
@@ -334,6 +339,19 @@ func run() error {
 	} else if *values {
 		log.Warn("values: SDE_URL is empty, archived killmails keep only their hash")
 	}
+	valuesOn := *values && *sdeURL != ""
+	sf := &ingest.StatsFill{Store: st, Log: log.With("component", "stats"), Metrics: im, Ready: func() bool {
+		if !valuesOn {
+			return true
+		}
+		vst, err := st.ValuesState()
+		return err == nil && vst.Done
+	}}
+	wg.Go(func() {
+		if err := sf.Run(ingestCtx); err != nil {
+			errc <- fmt.Errorf("stats: %w", err)
+		}
+	})
 	ix := &ingest.Indexer{Store: st, Log: log.With("component", "index"), Metrics: im}
 	wg.Go(func() {
 		if err := ix.Run(ingestCtx); err != nil {

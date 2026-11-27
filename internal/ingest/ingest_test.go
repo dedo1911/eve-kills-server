@@ -566,3 +566,35 @@ func getRec(t *testing.T, s *store.Store, id int64) (string, store.Source) {
 	}
 	return string(rec), src
 }
+
+func TestStatsFillWaitsForReady(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	ready := atomic.Bool{}
+	f := &StatsFill{Store: s, Log: quiet, Ready: ready.Load}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.Run(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	if s.StatsState().Done {
+		t.Fatal("ran before ready")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ready.Store(true)
+	ctx, cancel = context.WithCancel(context.Background())
+	go func() { done <- f.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for !s.StatsState().Done {
+		if time.Now().After(deadline) {
+			t.Fatal("not done")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+}

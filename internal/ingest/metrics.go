@@ -39,6 +39,10 @@ type Metrics struct {
 	priceTypes        prometheus.Gauge
 	priceRequests     *prometheus.CounterVec
 	priceBlocked      prometheus.Gauge
+	statsDone         prometheus.Gauge
+	statsAfter        prometheus.Gauge
+	statsTarget       prometheus.Gauge
+	statsKillmails    prometheus.Counter
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -162,6 +166,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_prices_blocked",
 			Help: "1 while every request to zKillboard's price API is held after a 429 or a 403.",
 		}),
+		statsDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_stats_complete",
+			Help: "1 once every stored killmail is in the statistics per character, corporation and alliance.",
+		}),
+		statsAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_stats_backfill_after_killmail_id",
+			Help: "The last killmail ID the stats backfill has counted; it walks the stored killmails in ID order.",
+		}),
+		statsTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_stats_backfill_target_killmail_id",
+			Help: "The highest killmail ID stored when the stats backfill started: where it ends.",
+		}),
+		statsKillmails: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_stats_backfill_killmails_total",
+			Help: "Killmails the stats backfill has counted.",
+		}),
 	}
 	// Every result starts at 0: rate() and increase() count nothing for a
 	// series until its second sample, so a series born at its first Add
@@ -179,7 +199,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.backfillNext, m.backfillKillmails, m.blocked,
 			m.zkillKillmails, m.zkillDays, m.daysImported, m.oldestImported,
 			m.indexDone, m.indexAfter, m.indexTarget, m.indexKillmails,
-			m.valuesKillmails, m.valuesAfter, m.valuesTarget, m.valuesDone, m.priceTypes, m.priceRequests, m.priceBlocked)
+			m.valuesKillmails, m.valuesAfter, m.valuesTarget, m.valuesDone, m.priceTypes, m.priceRequests, m.priceBlocked,
+			m.statsDone, m.statsAfter, m.statsTarget, m.statsKillmails)
 	}
 	return m
 }

@@ -18,6 +18,8 @@
 //	i ...               who was on each killmail, see index.go
 //	m index             how far the index backfill has got
 //	p, v, m values      computed values of archived killmails, see values.go
+//	t, r, u, y          statistics per character, corporation and alliance (package stats)
+//	x, m stats          which killmails the statistics count, see stats.go
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -38,6 +40,7 @@ import (
 	"github.com/cockroachdb/pebble/v2/sstable"
 
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
+	"github.com/dedo1911/eve-kills-server/internal/stats"
 )
 
 // Source says where the stored copy of a killmail came from.
@@ -129,6 +132,9 @@ type Store struct {
 	changed   chan struct{}
 
 	indexDone atomic.Bool
+
+	statsDone  atomic.Bool
+	statsAfter atomic.Int64
 }
 
 // Open opens or creates the database in dir.
@@ -145,6 +151,7 @@ func Open(dir string, o Options) (*Store, error) {
 		FormatMajorVersion: pebble.FormatNewest,
 		Cache:              cache,
 		MemTableSize:       64 << 20,
+		Merger:             stats.Merger,
 		Logger:             pebbleLogger{o.Logger},
 	}
 	for i := range opts.Levels {
@@ -171,6 +178,10 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, err
 	}
 	if err := s.openValues(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openStats(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -266,7 +277,7 @@ func (s *Store) PutBackfill(km Killmail, seq, uploadedAt, next, end int64) (repl
 func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []byte, keepLive bool) (inserted, written bool, err error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	src, known, err := s.source(km.ID)
+	old, src, known, err := s.current(km.ID)
 	if err != nil {
 		return false, false, err
 	}
@@ -277,6 +288,13 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 		b.Set(killmailKey(km.ID), encodeRecord(SourceLive, km.Record), nil)
 		b.Set(dayKey(km.Day, km.ID), nil, nil)
 		s.index(b, km)
+		if known {
+			if err := s.statsReplace(b, km.ID, old, km.Record); err != nil {
+				return false, false, err
+			}
+		} else {
+			s.statsNew(b, km.ID, km.Record)
+		}
 	}
 	var feed [16]byte
 	binary.BigEndian.PutUint64(feed[:8], uint64(km.ID))
@@ -413,6 +431,7 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 		b.Set(dayKey(km.Day, km.ID), nil, nil)
 		b.Set(pendingKey(km.ID), nil, nil)
 		s.index(b, km)
+		s.statsNew(b, km.ID, km.Record)
 		delta[km.Day]++
 		inserted++
 	}

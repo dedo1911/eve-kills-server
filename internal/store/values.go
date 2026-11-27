@@ -175,12 +175,15 @@ func (s *Store) PutComputed(items []Computed, st *ValuesState) error {
 	defer b.Close()
 	for _, c := range items {
 		if c.Record != nil {
-			src, known, err := s.source(c.ID)
+			old, src, known, err := s.current(c.ID)
 			if err != nil {
 				return err
 			}
 			if known && src == SourceHistory {
 				b.Set(killmailKey(c.ID), encodeRecord(SourceHistory, c.Record), nil)
+				if err := s.statsReplace(b, c.ID, old, c.Record); err != nil {
+					return err
+				}
 			}
 		}
 		b.Delete(pendingKey(c.ID), nil)
