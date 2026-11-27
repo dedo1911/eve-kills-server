@@ -29,7 +29,8 @@ const (
 // computed again.
 //
 // 2: no totalDroppableValue before killmail 21112472, as on zKillboard.
-const valuesVersion = 2
+// 3: points, npc, solo and awox too.
+const valuesVersion = 3
 
 var keyValues = []byte("m values")
 

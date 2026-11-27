@@ -33,17 +33,16 @@ and `history/{day}.json` its hash. That covers everything older than the
 day the server first started, minus the week of feed R2Z2 still had then
 (see "First start"). A killmail the server first saw in the archive is
 stored with `"zkb": {"hash": "..."}`, and the value pass then adds the value
-fields it computes the way zKillboard does (see "Values of archived
-killmails"), marked `"computed": true`:
+fields, points and flags it computes the way zKillboard does (see "Values of
+archived killmails"), marked `"computed": true`:
 
 ```json
 "zkb":{"hash":"e32eb2e5...","fittedValue":326269.17,"droppedValue":60280.92,
        "destroyedValue":266001.17,"totalValue":326282.09,"totalDroppableValue":121265.42,
-       "computed":true}
+       "points":1,"npc":true,"solo":false,"awox":false,"computed":true}
 ```
 
-Labels, `points`, `npc`, `solo`, `awox`, `locationID` and `attackerCount`
-stay zKillboard's alone. A handful of archived killmails (16 of 12,441 on
+`labels`, `locationID` and `attackerCount` stay zKillboard's alone. A handful of archived killmails (16 of 12,441 on
 2026-11-19) have no entry in the hash index and get no `hash`.
 
 ## API
@@ -276,7 +275,11 @@ capsules 10,000. The sums count what zKillboard counts: modules, rigs,
 subsystems and fighters in their slots as fitted; everything inside a
 destroyed container as destroyed; blueprint copies, ships in a frigate bay
 and the golden pod implant at 0.01; rigs and subsystems out of the
-droppable value. Before killmail 21112472 zKillboard has no
+droppable value. `points`, `npc`, `solo` and `awox` are `Points::getKillPoints`
+and the `isNPC`, `isSolo` and `isAwox` of `cron/3.queueProcess.php`, with the
+groups, categories and three dogma attributes (meta level, heat damage, rig
+size) from the SDE; on 231 sampled killmails they match zKillboard's on 230,
+the other being a killmail zKillboard marks NPC with 16 points. Before killmail 21112472 zKillboard has no
 `totalDroppableValue`, so neither does the computed `zkb`; killmails 1 and 3
 (December 2007) come out equal to zKillboard's to the cent.
 

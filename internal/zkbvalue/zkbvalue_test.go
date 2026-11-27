@@ -191,12 +191,12 @@ func TestValues(t *testing.T) {
 }
 
 func TestZKB(t *testing.T) {
-	got := string(ZKB("abc", Values{Fitted: 1.5, Dropped: 0, Destroyed: 12345678901.25, Total: 12345678901.25, TotalDroppable: 3, HasDroppable: true}))
-	want := `{"hash":"abc","fittedValue":1.5,"droppedValue":0,"destroyedValue":12345678901.25,"totalValue":12345678901.25,"totalDroppableValue":3,"computed":true}`
+	got := string(ZKB("abc", Values{Fitted: 1.5, Dropped: 0, Destroyed: 12345678901.25, Total: 12345678901.25, TotalDroppable: 3, HasDroppable: true}, Flags{Points: 7, Solo: true}))
+	want := `{"hash":"abc","fittedValue":1.5,"droppedValue":0,"destroyedValue":12345678901.25,"totalValue":12345678901.25,"totalDroppableValue":3,"points":7,"npc":false,"solo":true,"awox":false,"computed":true}`
 	if got != want {
 		t.Fatalf("ZKB\n got %s\nwant %s", got, want)
 	}
-	if got := string(ZKB("", Values{Total: 2})); got != `{"fittedValue":0,"droppedValue":0,"destroyedValue":0,"totalValue":2,"computed":true}` {
+	if got := string(ZKB("", Values{Total: 2}, Flags{Points: 1, NPC: true})); got != `{"fittedValue":0,"droppedValue":0,"destroyedValue":0,"totalValue":2,"points":1,"npc":true,"solo":false,"awox":false,"computed":true}` {
 		t.Fatalf("old killmail, no hash: %s", got)
 	}
 }
@@ -214,5 +214,57 @@ func TestValuesUseTheHistoryBeforeTheKill(t *testing.T) {
 	p.FullHistory = true
 	if v, _ := p.Values(k); v.Total != 10 {
 		t.Fatalf("whole history: %+v", v)
+	}
+}
+
+func TestFlags(t *testing.T) {
+	sde := &SDE{
+		Types: map[int32]TypeInfo{
+			587:   {Group: 25, Category: 6},    // Rifter, frigate
+			670:   {Group: 29, Category: 6},    // Capsule
+			35832: {Group: 1657, Category: 65}, // Astrahus
+			2873:  {Group: 55, Category: 7},    // a gun with heat damage
+			3829:  {Group: 54, Category: 7},    // a mining laser
+		},
+		Dogma: map[int32]Dogma{587: {RigSize: 1}, 2873: {MetaLevel: 5, Heat: true}},
+	}
+	player := func(char, corp int64, ship int32, final bool) Attacker {
+		return Attacker{Character: char, Corporation: corp, Ship: ship, FinalBlow: final}
+	}
+	k := &Killmail{ID: 100000000}
+	k.Victim = Victim{Character: 90000001, Corporation: 98000001, Ship: 587,
+		Items: []Item{{Type: 2873, Flag: 27, Destroyed: 2}}}
+
+	// One player in a Rifter: solo. Points: base 5, danger 2*(1+2)=6 →
+	// (5+6)*1 = 11, one player, same size ships: 11.
+	k.Attackers = []Attacker{player(90000002, 98000002, 587, true)}
+	if f := sde.Flags(k); f != (Flags{Points: 11, Solo: true}) {
+		t.Fatalf("solo: %+v", f)
+	}
+	// Two players: not solo, points divided by 2*max(1, 1)=2.
+	k.Attackers = append(k.Attackers, player(90000003, 98000003, 587, false))
+	if f := sde.Flags(k); f != (Flags{Points: 5}) {
+		t.Fatalf("two attackers: %+v", f)
+	}
+	// The final blow from the victim's corporation: awox.
+	k.Attackers = []Attacker{player(90000002, 98000001, 587, true)}
+	if f := sde.Flags(k); !f.Awox || !f.Solo {
+		t.Fatalf("awox: %+v", f)
+	}
+	// A structure on the killmail: 1 point, not solo.
+	k.Attackers = []Attacker{player(90000002, 98000002, 35832, true)}
+	if f := sde.Flags(k); f.Points != 1 || f.Solo {
+		t.Fatalf("structure: %+v", f)
+	}
+	// Only NPCs: npc, 1 point.
+	k.Attackers = []Attacker{{Corporation: 1000125, Ship: 587, FinalBlow: true}}
+	if f := sde.Flags(k); f != (Flags{Points: 1, NPC: true}) {
+		t.Fatalf("npc: %+v", f)
+	}
+	// A capsule is never solo.
+	k.Victim.Ship = 670
+	k.Attackers = []Attacker{player(90000002, 98000002, 587, true)}
+	if f := sde.Flags(k); f.Solo {
+		t.Fatalf("capsule: %+v", f)
 	}
 }

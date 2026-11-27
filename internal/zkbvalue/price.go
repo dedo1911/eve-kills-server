@@ -36,6 +36,15 @@ type SDE struct {
 	Types map[int32]TypeInfo
 	// Blueprints by product type ID.
 	Blueprints map[int32]Blueprint
+	// Dogma holds the three attributes the kill points read.
+	Dogma map[int32]Dogma
+}
+
+// Dogma is what the kill points read of a type's dogma attributes.
+type Dogma struct {
+	MetaLevel float64 // 633
+	Heat      bool    // 1211 (heat damage) is set: a module that overloads
+	RigSize   float64 // 1547, 0 when unset
 }
 
 // Series is zKillboard's daily price history of a type: one value per UTC

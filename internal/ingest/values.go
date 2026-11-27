@@ -286,7 +286,7 @@ func (v *Valuer) compute(rec []byte, killTime time.Time) ([]byte, error) {
 		json.Unmarshal(rec[i+7:len(rec)-1], &z)
 		hash = z.Hash
 	}
-	zkb := zkbvalue.ZKB(hash, vals)
+	zkb := zkbvalue.ZKB(hash, vals, v.pricer.SDE.Flags(&k))
 	if i < 0 {
 		return killmail.Build(rec, zkb)
 	}

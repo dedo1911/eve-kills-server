@@ -10,10 +10,11 @@ import (
 	"strings"
 )
 
-// LoadSDE reads from eve-sde-server what the price rule needs: every type's
-// group and English name, every group's category, and the manufacturing
-// recipes by product, as zKillboard reads them (the first product, each
-// material at ME 10, a later blueprint for the same product winning).
+// LoadSDE reads from eve-sde-server what the price rule and the flags
+// need: every type's group and English name, every group's category, the
+// manufacturing recipes by product, as zKillboard reads them (the first
+// product, each material at ME 10, a later blueprint for the same product
+// winning), and three dogma attributes (meta level, heat damage, rig size).
 func LoadSDE(ctx context.Context, client *http.Client, baseURL, userAgent string) (*SDE, error) {
 	base := strings.TrimRight(baseURL, "/")
 	sde := &SDE{Types: map[int32]TypeInfo{}, Blueprints: map[int32]Blueprint{}}
@@ -75,6 +76,38 @@ func LoadSDE(ctx context.Context, client *http.Client, baseURL, userAgent string
 			mats[mat.Type] = max(1, int64(math.Ceil(0.9*float64(mat.Quantity))))
 		}
 		sde.Blueprints[m.Products[0].Type] = Blueprint{Quantity: max(1, m.Products[0].Quantity), Materials: mats}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	sde.Dogma = map[int32]Dogma{}
+	err = lines(ctx, client, base+"/v1/tables/typeDogma?fields=typeID,dogmaAttributes", userAgent, func(b []byte) error {
+		var td struct {
+			Type  int32 `json:"typeID"`
+			Attrs []struct {
+				ID    int32   `json:"attributeID"`
+				Value float64 `json:"value"`
+			} `json:"dogmaAttributes"`
+		}
+		if err := json.Unmarshal(b, &td); err != nil {
+			return err
+		}
+		var d Dogma
+		keep := false
+		for _, a := range td.Attrs {
+			switch a.ID {
+			case 633:
+				d.MetaLevel, keep = a.Value, true
+			case 1211:
+				d.Heat, keep = true, true
+			case 1547:
+				d.RigSize, keep = a.Value, true
+			}
+		}
+		if keep {
+			sde.Dogma[td.Type] = d
+		}
 		return nil
 	})
 	if err != nil {

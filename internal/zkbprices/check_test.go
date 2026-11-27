@@ -119,6 +119,7 @@ func TestCheckAgainstZKillboard(t *testing.T) {
 		}})
 	}
 
+	var flagN, flagOff int
 	for _, s := range samples {
 		var errA, errB []float64
 		for _, rec := range s.recs {
@@ -149,6 +150,17 @@ func TestCheckAgainstZKillboard(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// Points and flags, which do not depend on prices.
+			f := sde.Flags(&k)
+			pts, _ := want["points"].(float64)
+			npc, _ := want["npc"].(bool)
+			solo, _ := want["solo"].(bool)
+			awox, _ := want["awox"].(bool)
+			flagN++
+			if int64(pts) != f.Points || npc != f.NPC || solo != f.Solo || awox != f.Awox {
+				flagOff++
+				t.Logf("%s %d flags: zkill points %v npc %v solo %v awox %v | ours %+v", s.name, k.ID, pts, npc, solo, awox, f)
+			}
 			theirs, _ := want["totalValue"].(float64)
 			ra, rb := rel(got[0].Total, theirs), rel(got[1].Total, theirs)
 			errA, errB = append(errA, ra), append(errB, rb)
@@ -163,7 +175,7 @@ func TestCheckAgainstZKillboard(t *testing.T) {
 		t.Logf("== %s: %d killmails. A: median %.2f%%, within 1%% %d, within 5%% %d | B: median %.2f%%, within 1%% %d, within 5%% %d",
 			s.name, len(errA), 100*median(errA), within(errA, 0.01), within(errA, 0.05), 100*median(errB), within(errB, 0.01), within(errB, 0.05))
 	}
-	t.Logf("price histories: %d types", len(docs))
+	t.Logf("price histories: %d types; points and flags: %d of %d differ", len(docs), flagOff, flagN)
 }
 
 func env(k, def string) string {

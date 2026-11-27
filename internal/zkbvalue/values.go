@@ -17,15 +17,36 @@ type Item struct {
 	Items     []Item `json:"items"`
 }
 
-// Killmail is what the value sums read from an ESI killmail or a stored
-// record.
+// Killmail is what the value sums and the flags read from an ESI
+// killmail or a stored record.
 type Killmail struct {
-	ID     int64     `json:"killmail_id"`
-	Time   time.Time `json:"killmail_time"`
-	Victim struct {
-		Ship  int32  `json:"ship_type_id"`
-		Items []Item `json:"items"`
-	} `json:"victim"`
+	ID        int64      `json:"killmail_id"`
+	Time      time.Time  `json:"killmail_time"`
+	System    int32      `json:"solar_system_id"`
+	Victim    Victim     `json:"victim"`
+	Attackers []Attacker `json:"attackers"`
+}
+
+// Victim is the victim of a killmail.
+type Victim struct {
+	Character   int64  `json:"character_id"`
+	Corporation int64  `json:"corporation_id"`
+	Alliance    int64  `json:"alliance_id"`
+	Faction     int64  `json:"faction_id"`
+	Ship        int32  `json:"ship_type_id"`
+	DamageTaken int64  `json:"damage_taken"`
+	Items       []Item `json:"items"`
+}
+
+// Attacker is one attacker of a killmail.
+type Attacker struct {
+	Character   int64 `json:"character_id"`
+	Corporation int64 `json:"corporation_id"`
+	Alliance    int64 `json:"alliance_id"`
+	Faction     int64 `json:"faction_id"`
+	Ship        int32 `json:"ship_type_id"`
+	FinalBlow   bool  `json:"final_blow"`
+	Damage      int64 `json:"damage_done"`
 }
 
 // Values are zKillboard's value fields of a killmail, in ISK.
@@ -219,10 +240,10 @@ func (p *Pricer) totalDroppable(killID int64, items []Item, km string, cargo boo
 }
 
 // ZKB is the zkb object of an archived killmail with computed values: the
-// archive's hash, the values in zKillboard's order (totalDroppableValue
-// only where zKillboard has it), and "computed": true so they can be told
-// from zKillboard's own.
-func ZKB(hash string, v Values) []byte {
+// archive's hash, the values and the flags in zKillboard's order
+// (totalDroppableValue only where zKillboard has it), and "computed": true
+// so they can be told from zKillboard's own.
+func ZKB(hash string, v Values, f Flags) []byte {
 	b := []byte(`{`)
 	if hash != "" {
 		h, _ := json.Marshal(hash)
@@ -230,19 +251,27 @@ func ZKB(hash string, v Values) []byte {
 		b = append(b, h...)
 		b = append(b, ',')
 	}
-	for _, f := range [...]struct {
+	for _, fv := range [...]struct {
 		name string
 		v    float64
 	}{{"fittedValue", v.Fitted}, {"droppedValue", v.Dropped}, {"destroyedValue", v.Destroyed},
 		{"totalValue", v.Total}, {"totalDroppableValue", v.TotalDroppable}} {
-		if f.name == "totalDroppableValue" && !v.HasDroppable {
+		if fv.name == "totalDroppableValue" && !v.HasDroppable {
 			continue
 		}
 		b = append(b, '"')
-		b = append(b, f.name...)
+		b = append(b, fv.name...)
 		b = append(b, `":`...)
-		b = strconv.AppendFloat(b, f.v, 'f', -1, 64)
+		b = strconv.AppendFloat(b, fv.v, 'f', -1, 64)
 		b = append(b, ',')
 	}
-	return append(b, `"computed":true}`...)
+	b = append(b, `"points":`...)
+	b = strconv.AppendInt(b, f.Points, 10)
+	b = append(b, `,"npc":`...)
+	b = strconv.AppendBool(b, f.NPC)
+	b = append(b, `,"solo":`...)
+	b = strconv.AppendBool(b, f.Solo)
+	b = append(b, `,"awox":`...)
+	b = strconv.AppendBool(b, f.Awox)
+	return append(b, `,"computed":true}`...)
 }
