@@ -1,7 +1,6 @@
 package zkbvalue
 
 import (
-	"strings"
 	"testing"
 	"time"
 )
@@ -173,6 +172,7 @@ func TestValues(t *testing.T) {
 	}
 	want.Total = want.Dropped + want.Destroyed
 	want.TotalDroppable = 1_000_000*2 + 100*100 + 2*2_000 + 0.01 + 0.01 + 5_000 + 500*4
+	want.HasDroppable = true
 	for _, f := range []*float64{&want.Fitted, &want.Dropped, &want.Destroyed, &want.Total, &want.TotalDroppable} {
 		*f = Round2(*f)
 	}
@@ -185,19 +185,19 @@ func TestValues(t *testing.T) {
 	k.ID = 1000
 	k.Victim.Items = []Item{{Type: 3829, Flag: 5, Destroyed: 1, Items: []Item{{Type: 691, Flag: 5, Dropped: 1}}}}
 	v, _ = p.Values(k)
-	if v.TotalDroppable != 0 || v.Destroyed != Round2(300_000+5_000+0.01) {
+	if v.TotalDroppable != 0 || v.HasDroppable || v.Destroyed != Round2(300_000+5_000+0.01) {
 		t.Fatalf("old killmail: %+v", v)
 	}
 }
 
 func TestZKB(t *testing.T) {
-	got := string(ZKB("abc", Values{Fitted: 1.5, Dropped: 0, Destroyed: 12345678901.25, Total: 12345678901.25, TotalDroppable: 3}))
+	got := string(ZKB("abc", Values{Fitted: 1.5, Dropped: 0, Destroyed: 12345678901.25, Total: 12345678901.25, TotalDroppable: 3, HasDroppable: true}))
 	want := `{"hash":"abc","fittedValue":1.5,"droppedValue":0,"destroyedValue":12345678901.25,"totalValue":12345678901.25,"totalDroppableValue":3,"computed":true}`
 	if got != want {
 		t.Fatalf("ZKB\n got %s\nwant %s", got, want)
 	}
-	if strings.Contains(string(ZKB("", Values{})), "hash") {
-		t.Fatal("empty hash written")
+	if got := string(ZKB("", Values{Total: 2})); got != `{"fittedValue":0,"droppedValue":0,"destroyedValue":0,"totalValue":2,"computed":true}` {
+		t.Fatalf("old killmail, no hash: %s", got)
 	}
 }
 

@@ -535,7 +535,8 @@ func TestValuer(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Ship 587 + two modules at 2873 each.
-	want := `"zkb":{"hash":"a","fittedValue":6333,"droppedValue":0,"destroyedValue":6333,"totalValue":6333,"totalDroppableValue":0,"computed":true}}`
+	// Killmail 10 is older than any totalDroppableValue.
+	want := `"zkb":{"hash":"a","fittedValue":6333,"droppedValue":0,"destroyedValue":6333,"totalValue":6333,"computed":true}}`
 	if got, src := getRec(t, s, 10); src != store.SourceHistory || !strings.HasSuffix(got, want) {
 		t.Fatalf("killmail 10: %s %v", got, src)
 	}

@@ -27,7 +27,9 @@ const (
 // valuesVersion is the version of the value computation. Open starts the
 // walk over when the stored one differs, so every archived killmail is
 // computed again.
-const valuesVersion = 1
+//
+// 2: no totalDroppableValue before killmail 21112472, as on zKillboard.
+const valuesVersion = 2
 
 var keyValues = []byte("m values")
 

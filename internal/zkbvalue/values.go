@@ -35,6 +35,9 @@ type Values struct {
 	Destroyed      float64
 	Total          float64
 	TotalDroppable float64
+	// HasDroppable is false before killmail 21112472, where zKillboard
+	// has no totalDroppableValue at all.
+	HasDroppable bool
 }
 
 // oldKillID: before it zKillboard skips totalDroppableValue and treats
@@ -97,6 +100,7 @@ func (p *Pricer) Values(k *Killmail) (Values, error) {
 		Destroyed:      Round2(destroyed),
 		Total:          Round2(destroyed + dropped),
 		TotalDroppable: Round2(droppable),
+		HasDroppable:   k.ID >= oldKillID,
 	}, nil
 }
 
@@ -215,8 +219,9 @@ func (p *Pricer) totalDroppable(killID int64, items []Item, km string, cargo boo
 }
 
 // ZKB is the zkb object of an archived killmail with computed values: the
-// archive's hash, the values in zKillboard's order, and "computed": true so
-// they can be told from zKillboard's own.
+// archive's hash, the values in zKillboard's order (totalDroppableValue
+// only where zKillboard has it), and "computed": true so they can be told
+// from zKillboard's own.
 func ZKB(hash string, v Values) []byte {
 	b := []byte(`{`)
 	if hash != "" {
@@ -230,6 +235,9 @@ func ZKB(hash string, v Values) []byte {
 		v    float64
 	}{{"fittedValue", v.Fitted}, {"droppedValue", v.Dropped}, {"destroyedValue", v.Destroyed},
 		{"totalValue", v.Total}, {"totalDroppableValue", v.TotalDroppable}} {
+		if f.name == "totalDroppableValue" && !v.HasDroppable {
+			continue
+		}
 		b = append(b, '"')
 		b = append(b, f.name...)
 		b = append(b, `":`...)

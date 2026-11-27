@@ -276,7 +276,9 @@ capsules 10,000. The sums count what zKillboard counts: modules, rigs,
 subsystems and fighters in their slots as fitted; everything inside a
 destroyed container as destroyed; blueprint copies, ships in a frigate bay
 and the golden pod implant at 0.01; rigs and subsystems out of the
-droppable value.
+droppable value. Before killmail 21112472 zKillboard has no
+`totalDroppableValue`, so neither does the computed `zkb`; killmails 1 and 3
+(December 2007) come out equal to zKillboard's to the cent.
 
 The daily prices are zKillboard's, from `/api/prices/{typeID}/`: one request
 per type, at `ZKB_RATE` (one a second), stored for good under `p<type>`.
