@@ -60,6 +60,7 @@ func run() error {
 		backfill        = flag.Bool("backfill", env.Bool("BACKFILL", true), "on a database started at the head of the feed, read the files R2Z2 had already published (BACKFILL)")
 		r2z2Rate        = flag.Float64("r2z2-rate", env.Float("R2Z2_RATE", 2), "requests a second to R2Z2, all of them (R2Z2_RATE); count on 10 per IP, shared with everything behind it (zKillboard says 15)")
 		r2z2Block       = flag.Duration("r2z2-block", env.Duration("R2Z2_BLOCK", 15*time.Minute), "hold every R2Z2 request this long after a 403 or 429 (R2Z2_BLOCK)")
+		r2z2IdleWait    = flag.Duration("r2z2-idle-wait", env.Duration("R2Z2_IDLE_WAIT", 6*time.Second), "wait after a 404 at the head of the live feed (R2Z2_IDLE_WAIT): at least 6s, 6s times the replicas behind one IP (R2Z2 bans an IP for excessive 404s)")
 		readyAfterHist  = flag.Bool("ready-after-history", env.Bool("READY_AFTER_HISTORY", true), "report ready only once the history import has finished a pass (READY_AFTER_HISTORY)")
 		compatAddr      = flag.String("compat", env.String("COMPAT_ADDR", ":4004"), "wanderer-kills-compatible API address, empty to disable (COMPAT_ADDR)")
 		esiURL          = flag.String("esi", env.String("ESI_URL", "https://esi.evetech.net"), "ESI base URL, for the names of the compatible API (ESI_URL)")
@@ -124,10 +125,14 @@ func run() error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	im := ingest.NewMetrics(reg)
-	// zKillboard documents 15 a second per IP; R2Z2 has banned our IP while
-	// this server made 2, so the budget is 10 (README, How the data gets in).
+	// zKillboard documents 15 a second per IP and we don't trust it, so the
+	// budget is 10; R2Z2 also bans an IP that asks again too soon after a
+	// 404 (README, How the data gets in).
 	if *r2z2Rate <= 0 || *r2z2Rate > 10 {
 		return fmt.Errorf("r2z2-rate %v: want more than 0 and at most 10", *r2z2Rate)
+	}
+	if *r2z2IdleWait < 6*time.Second {
+		return fmt.Errorf("r2z2-idle-wait %v: want at least 6s", *r2z2IdleWait)
 	}
 	client := &r2z2.Client{
 		BaseURL:   *r2z2URL,
@@ -297,7 +302,7 @@ func run() error {
 	if *live {
 		l := &ingest.Live{
 			Feed: client, Store: st, Log: log.With("component", "live"),
-			Start: *liveStart, Metrics: im,
+			Start: *liveStart, Metrics: im, IdleWait: *r2z2IdleWait,
 		}
 		wg.Go(func() {
 			if err := l.Run(ingestCtx); err != nil {

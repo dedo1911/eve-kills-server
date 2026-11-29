@@ -221,10 +221,19 @@ non-empty User-Agent, compression, at most 15 requests a second per IP, and
 at least six seconds before asking again for a sequence that answered 404.
 Past the limit zKillboard bans the IP for an hour.
 
-We count on 10 a second, not 15. In November 2026 R2Z2 banned our IP three
-times, for an hour each, while the two replicas made 2 requests a second
-between them, and the cause was never found. `R2Z2_RATE` refuses more
-than 10.
+We count on 10 a second, not 15, because we don't trust the figure.
+`R2Z2_RATE` refuses more than 10.
+
+R2Z2 also bans an IP for an hour over "excessive 404 responses", as its
+answer says, at a threshold it doesn't publish. That is what banned ours
+four times in November 2026, while the two replicas made under 2 requests
+a second between them. At the head of the feed each one asked again six
+seconds after every 404, so the IP got twice the 404s of a single client:
+about 20 a minute, every minute, with no spike before any of the bans. The
+wait after a 404 at the head is `R2Z2_IDLE_WAIT`: six seconds times the
+replicas behind one IP. Production runs two at 12 s, one 404 every six
+seconds from the IP, at the cost of about three more seconds, on average,
+before a new killmail arrives.
 
 The limit is per IP and the cluster leaves from one, which it shares with
 every device behind the same connection. So the process holds every
@@ -248,7 +257,7 @@ it keeps up even with that minute.
 **Live feed** ([internal/ingest/live.go](internal/ingest/live.go)). It
 fetches `ephemeral/{N}.json`, stores the killmail and moves to N+1. A 404
 past the feed's pointer (`sequence.json`, which trails the newest file by up
-to 51) is the head: wait six seconds and ask again. A killmail the feed
+to 51) is the head: wait `R2Z2_IDLE_WAIT` (six seconds) and ask again. A killmail the feed
 sends again replaces the stored copy.
 
 The next sequence to fetch is written in the same batch as the killmail, so
@@ -523,6 +532,7 @@ Every setting is a flag or an environment variable; the flag wins.
 | `USER_AGENT` | `eve-kills-server/<version> (+https://github.com/dedo1911/eve-kills-server)` | sent to R2Z2 |
 | `R2Z2_RATE` | `2` | requests a second to R2Z2, all loops together (at most 10) |
 | `R2Z2_BLOCK` | `15m` | hold every R2Z2 request this long after a 403 or 429 |
+| `R2Z2_IDLE_WAIT` | `6s` | wait after a 404 at the head of the live feed (at least 6s; 6s times the replicas behind one IP) |
 | `LIVE` | `true` | follow the live feed |
 | `LIVE_START` | `latest` | first sequence on an empty database: `latest`, `oldest` or a number |
 | `BACKFILL` | `true` | after a `latest` start, read the week R2Z2 had already published |

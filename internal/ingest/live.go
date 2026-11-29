@@ -37,7 +37,9 @@ type Live struct {
 	Store *store.Store
 	Log   *slog.Logger
 	// IdleWait is the wait after a 404 at the head of the feed. zKillboard
-	// asks for at least six seconds.
+	// asks for at least six seconds, and R2Z2 bans an IP for an hour over
+	// "excessive 404 responses": processes behind one IP each wait six
+	// seconds times their number. Default six seconds.
 	IdleWait time.Duration
 	// MaxBackoff caps the wait after errors.
 	MaxBackoff time.Duration
