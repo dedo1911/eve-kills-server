@@ -58,7 +58,7 @@ func run() error {
 		live            = flag.Bool("live", env.Bool("LIVE", true), "follow the R2Z2 live feed (LIVE)")
 		liveStart       = flag.String("live-start", env.String("LIVE_START", "latest"), "first sequence on an empty database: latest (and backfill the rest), oldest or a number (LIVE_START)")
 		backfill        = flag.Bool("backfill", env.Bool("BACKFILL", true), "on a database started at the head of the feed, read the files R2Z2 had already published (BACKFILL)")
-		r2z2Rate        = flag.Float64("r2z2-rate", env.Float("R2Z2_RATE", 2), "requests a second to R2Z2, all of them (R2Z2_RATE); zKillboard allows 15 per IP, shared with the rest of the cluster")
+		r2z2Rate        = flag.Float64("r2z2-rate", env.Float("R2Z2_RATE", 2), "requests a second to R2Z2, all of them (R2Z2_RATE); count on 10 per IP, shared with everything behind it (zKillboard says 15)")
 		r2z2Block       = flag.Duration("r2z2-block", env.Duration("R2Z2_BLOCK", 15*time.Minute), "hold every R2Z2 request this long after a 403 or 429 (R2Z2_BLOCK)")
 		readyAfterHist  = flag.Bool("ready-after-history", env.Bool("READY_AFTER_HISTORY", true), "report ready only once the history import has finished a pass (READY_AFTER_HISTORY)")
 		compatAddr      = flag.String("compat", env.String("COMPAT_ADDR", ":4004"), "wanderer-kills-compatible API address, empty to disable (COMPAT_ADDR)")
@@ -124,8 +124,10 @@ func run() error {
 	reg := prometheus.NewRegistry()
 	reg.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}))
 	im := ingest.NewMetrics(reg)
-	if *r2z2Rate <= 0 || *r2z2Rate > 15 {
-		return fmt.Errorf("r2z2-rate %v: want more than 0 and at most 15", *r2z2Rate)
+	// zKillboard documents 15 a second per IP; R2Z2 has banned our IP while
+	// this server made 2, so the budget is 10 (README, How the data gets in).
+	if *r2z2Rate <= 0 || *r2z2Rate > 10 {
+		return fmt.Errorf("r2z2-rate %v: want more than 0 and at most 10", *r2z2Rate)
 	}
 	client := &r2z2.Client{
 		BaseURL:   *r2z2URL,

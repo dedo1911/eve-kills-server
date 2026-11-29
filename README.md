@@ -221,12 +221,17 @@ non-empty User-Agent, compression, at most 15 requests a second per IP, and
 at least six seconds before asking again for a sequence that answered 404.
 Past the limit zKillboard bans the IP for an hour.
 
-The limit is per IP and the cluster leaves from one, so the process holds
-every request it makes, from all three loops, to `R2Z2_RATE` (2 a second,
-no bursts). A 403 or 429 holds every request for `R2Z2_BLOCK` (15 minutes),
-or longer if `Retry-After` asks. In November 2026 the other R2Z2 client in
-the cluster is wanderer-kills, at up to 10 a second while it catches up a
-backlog: two replicas of this server at 2 each keep the total at 14.
+We count on 10 a second, not 15. In November 2026 R2Z2 banned our IP three
+times, for an hour each, while the two replicas made 2 requests a second
+between them, and the cause was never found. `R2Z2_RATE` refuses more
+than 10.
+
+The limit is per IP and the cluster leaves from one, which it shares with
+every device behind the same connection. So the process holds every
+request it makes, from all three loops, to `R2Z2_RATE` (2 a second, no
+bursts). A 403 or 429 holds every request for `R2Z2_BLOCK` (15 minutes),
+or longer if `Retry-After` asks. In production the two replicas run at 4
+each: 8 of the 10, with 2 left for whatever else goes out from that IP.
 
 The live feed goes first. While one of its requests waits or runs, and for
 a second after (`r2z2.Urgent`), the backfill and the history import wait,
@@ -237,7 +242,8 @@ the cursor falls behind and catches up afterwards. The busiest day on
 record, 2018-03-03, had 42,399 killmails, 3,320 in its busiest hour (0.9 a
 second) and 224 in its busiest minute (3.7 a second), counted by
 killmail_time. At 2 a second the feed lags a few minutes at most on a day
-like that, if zKillboard publishes them as they happen.
+like that, if zKillboard publishes them as they happen; at production's 4
+it keeps up even with that minute.
 
 **Live feed** ([internal/ingest/live.go](internal/ingest/live.go)). It
 fetches `ephemeral/{N}.json`, stores the killmail and moves to N+1. A 404
@@ -515,7 +521,7 @@ Every setting is a flag or an environment variable; the flag wins.
 | `CACHE_BYTES` | `256MiB` | Pebble block cache |
 | `R2Z2_URL` | `https://r2z2.zkillboard.com` | |
 | `USER_AGENT` | `eve-kills-server/<version> (+https://github.com/dedo1911/eve-kills-server)` | sent to R2Z2 |
-| `R2Z2_RATE` | `2` | requests a second to R2Z2, all loops together (at most 15) |
+| `R2Z2_RATE` | `2` | requests a second to R2Z2, all loops together (at most 10) |
 | `R2Z2_BLOCK` | `15m` | hold every R2Z2 request this long after a 403 or 429 |
 | `LIVE` | `true` | follow the live feed |
 | `LIVE_START` | `latest` | first sequence on an empty database: `latest`, `oldest` or a number |

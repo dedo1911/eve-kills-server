@@ -237,10 +237,10 @@ stat(4, 4, "Behind the pointer", "Sequences between sequence.json and the next o
      "The pointer trails the newest file by up to 51, so small negative values are normal.",
      f"max({m('evekills_live_pointer_sequence')} - on (pod) {m('evekills_live_next_sequence')})", "short", 0,
      [{"color": OK, "value": None}, {"color": WARN, "value": 500}, {"color": BAD, "value": 5000}])
-stat(8, 4, "R2Z2 requests/s", "All requests to R2Z2 from every replica. zKillboard allows 15 per IP, "
-     "shared with the rest of the cluster.",
+stat(8, 4, "R2Z2 requests/s", "All requests to R2Z2 from every replica. We count on 10 per IP (zKillboard "
+     "says 15), shared with everything that goes out from the same IP.",
      f"sum({rate('evekills_r2z2_requests_total')})", "reqps", 2,
-     [{"color": OK, "value": None}, {"color": WARN, "value": 8}, {"color": BAD, "value": 12}])
+     [{"color": OK, "value": None}, {"color": WARN, "value": 6}, {"color": BAD, "value": 8}])
 stat(12, 4, "R2Z2 held", "Replicas holding every R2Z2 request after a 403 or 429.",
      f"sum({m('evekills_r2z2_blocked')}) or vector(0)", "short", 0,
      [{"color": OK, "value": None}, {"color": BAD, "value": 1}], graph="none")
@@ -259,9 +259,9 @@ ts(12, 12, "Lag by replica", "Seconds since the upload time of the newest killma
    [target(f"time() - {m('evekills_live_last_upload_timestamp_seconds')}", "{{pod}}")], "s",
    calcs=("lastNotNull", "max"))
 y[0] += 8
-ts(0, 12, "R2Z2 requests by kind", "Requests per second from every replica, by kind, with zKillboard's limit.",
+ts(0, 12, "R2Z2 requests by kind", "Requests per second from every replica, by kind, with the limit we count on.",
    [target(f"sum by (kind) ({rate('evekills_r2z2_requests_total')})", "{{kind}}"),
-    target("vector(15)", "limit per IP", "B")], "reqps", stack=False, overrides={"limit per IP": BAD})
+    target("vector(10)", "limit per IP", "B")], "reqps", stack=False, overrides={"limit per IP": BAD})
 ts(12, 12, "R2Z2 answers", "By status code. 404 on ephemeral is the head of the feed; 403 or 429 hold "
    "every request; 0 is a transport error.",
    [target(f"sum by (code) ({rate('evekills_r2z2_requests_total')})", "{{code}}")], "reqps", stack=True)

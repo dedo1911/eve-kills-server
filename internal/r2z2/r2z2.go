@@ -4,8 +4,9 @@
 // zKillboard's terms (https://zkillboard.com/api/docs): a non-empty
 // User-Agent, compression, at most 15 requests a second per IP (an hour's
 // ban past it), and at least six seconds before asking again for a
-// sequence that answered 404. Client.Limiter enforces the request rate;
-// the six seconds are the caller's job.
+// sequence that answered 404. We count on 10, not 15: R2Z2 has banned our
+// IP while this server made 2 a second. Client.Limiter enforces the
+// request rate; the six seconds are the caller's job.
 package r2z2
 
 import (
