@@ -72,23 +72,26 @@ func Inspect(esi []byte) (Info, error) {
 }
 
 // Party is a character with its corporation and alliance, as the victim or
-// one attacker of a killmail. A zero ID is absent: NPCs have no character,
-// structures no character, many corporations no alliance.
+// one attacker of a killmail, and the ship type it flew. A zero ID is
+// absent: NPCs have no character, structures no character, many
+// corporations no alliance.
 type Party struct {
 	Character   int64 `json:"character_id"`
 	Corporation int64 `json:"corporation_id"`
 	Alliance    int64 `json:"alliance_id"`
+	Ship        int64 `json:"ship_type_id"`
 }
 
-// Parties are who was on a killmail, and when.
+// Parties are who was on a killmail, when and where.
 type Parties struct {
 	Time      time.Time `json:"killmail_time"`
+	System    int64     `json:"solar_system_id"`
 	Victim    Party     `json:"victim"`
 	Attackers []Party   `json:"attackers"`
 }
 
-// ReadParties reads the time, the victim and the attackers of an ESI
-// killmail or a stored record.
+// ReadParties reads the time, the solar system, the victim and the
+// attackers of an ESI killmail or a stored record.
 func ReadParties(rec []byte) (Parties, error) {
 	var p Parties
 	if err := json.Unmarshal(rec, &p); err != nil {

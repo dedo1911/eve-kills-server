@@ -32,6 +32,10 @@ type Metrics struct {
 	indexAfter        prometheus.Gauge
 	indexTarget       prometheus.Gauge
 	indexKillmails    prometheus.Counter
+	searchDone        prometheus.Gauge
+	searchAfter       prometheus.Gauge
+	searchTarget      prometheus.Gauge
+	searchKillmails   prometheus.Counter
 	valuesKillmails   *prometheus.CounterVec
 	valuesAfter       prometheus.Gauge
 	valuesTarget      prometheus.Gauge
@@ -138,6 +142,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_index_backfill_killmails_total",
 			Help: "Killmails the index backfill has indexed.",
 		}),
+		searchDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_search_index_complete",
+			Help: "1 once every stored killmail is in the search index (solar systems, ship types).",
+		}),
+		searchAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_search_index_backfill_after_killmail_id",
+			Help: "The last killmail ID the search index backfill has indexed; it walks the stored killmails in ID order.",
+		}),
+		searchTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_search_index_backfill_target_killmail_id",
+			Help: "The highest killmail ID stored when the search index backfill started: where it ends.",
+		}),
+		searchKillmails: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_search_index_backfill_killmails_total",
+			Help: "Killmails the search index backfill has indexed.",
+		}),
 		valuesKillmails: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "evekills_values_killmails_total",
 			Help: "Archived killmails the value pass handled: computed (rewritten with values), kept (the live feed's copy had replaced it).",
@@ -199,6 +219,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.backfillNext, m.backfillKillmails, m.blocked,
 			m.zkillKillmails, m.zkillDays, m.daysImported, m.oldestImported,
 			m.indexDone, m.indexAfter, m.indexTarget, m.indexKillmails,
+			m.searchDone, m.searchAfter, m.searchTarget, m.searchKillmails,
 			m.valuesKillmails, m.valuesAfter, m.valuesTarget, m.valuesDone, m.priceTypes, m.priceRequests, m.priceBlocked,
 			m.statsDone, m.statsAfter, m.statsTarget, m.statsKillmails)
 	}

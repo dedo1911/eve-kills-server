@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"sync/atomic"
 
 	"github.com/cockroachdb/pebble/v2"
 
@@ -67,17 +68,38 @@ type IndexState struct {
 	After int64
 }
 
+// walkedIndex is an index built by the write that stores a killmail and,
+// for the killmails stored before it existed, by a backfill that walks the
+// records in ID order: the participant index here, the search index in
+// search.go. Its state key holds <version:1> <done:1> <after:8>.
+type walkedIndex struct {
+	prefix  byte
+	key     []byte
+	version byte
+	done    *atomic.Bool
+	add     func(b *pebble.Batch, id int64, day killmail.Day, p killmail.Parties)
+}
+
+func (s *Store) participantIndex() walkedIndex {
+	return walkedIndex{prefix: prefixIndex, key: keyIndex, version: indexVersion, done: &s.indexDone, add: addIndex}
+}
+
 // openIndex starts the index over when there is none or it has another
 // layout. Called by Open, before any write.
-func (s *Store) openIndex() error {
-	v, closer, err := s.db.Get(keyIndex)
+func (s *Store) openIndex() error { return s.openWalked(s.participantIndex()) }
+
+// openWalked starts an index over when there is none or it has another
+// layout: its keys are dropped and its backfill starts from the first
+// killmail.
+func (s *Store) openWalked(x walkedIndex) error {
+	v, closer, err := s.db.Get(x.key)
 	switch {
 	case err == nil:
-		current := len(v) == 10 && v[0] == indexVersion
+		current := len(v) == 10 && v[0] == x.version
 		done := current && v[1] == 1
 		closer.Close()
 		if current {
-			s.indexDone.Store(done)
+			x.done.Store(done)
 			return nil
 		}
 	case !errors.Is(err, pebble.ErrNotFound):
@@ -85,16 +107,16 @@ func (s *Store) openIndex() error {
 	}
 	b := s.db.NewBatch()
 	defer b.Close()
-	if err := b.DeleteRange([]byte{prefixIndex}, []byte{prefixIndex + 1}, nil); err != nil {
+	if err := b.DeleteRange([]byte{x.prefix}, []byte{x.prefix + 1}, nil); err != nil {
 		return err
 	}
-	b.Set(keyIndex, indexValue(IndexState{}), nil)
+	b.Set(x.key, x.value(IndexState{}), nil)
 	return b.Commit(pebble.Sync)
 }
 
-func indexValue(st IndexState) []byte {
+func (x walkedIndex) value(st IndexState) []byte {
 	v := make([]byte, 10)
-	v[0] = indexVersion
+	v[0] = x.version
 	if st.Done {
 		v[1] = 1
 	}
@@ -103,8 +125,10 @@ func indexValue(st IndexState) []byte {
 }
 
 // IndexState returns how far IndexBackfill has got.
-func (s *Store) IndexState() (IndexState, error) {
-	v, closer, err := s.db.Get(keyIndex)
+func (s *Store) IndexState() (IndexState, error) { return s.walkState(s.participantIndex()) }
+
+func (s *Store) walkState(x walkedIndex) (IndexState, error) {
+	v, closer, err := s.db.Get(x.key)
 	if errors.Is(err, pebble.ErrNotFound) {
 		return IndexState{}, nil
 	}
@@ -113,7 +137,7 @@ func (s *Store) IndexState() (IndexState, error) {
 	}
 	defer closer.Close()
 	if len(v) != 10 {
-		return IndexState{}, errors.New("store: bad index state")
+		return IndexState{}, fmt.Errorf("store: bad state in %q", x.key)
 	}
 	return IndexState{Done: v[1] == 1, After: int64(binary.BigEndian.Uint64(v[2:]))}, nil
 }
@@ -126,7 +150,11 @@ func (s *Store) IndexComplete() bool { return s.indexDone.Load() }
 // left it sets Done. Killmails stored meanwhile are indexed by the write
 // that stores them, so one walk to the end covers everything.
 func (s *Store) IndexBackfill(n int) (st IndexState, indexed int, err error) {
-	st, err = s.IndexState()
+	return s.walkBackfill(s.participantIndex(), n)
+}
+
+func (s *Store) walkBackfill(x walkedIndex, n int) (st IndexState, indexed int, err error) {
+	st, err = s.walkState(x)
 	if err != nil || st.Done {
 		return st, 0, err
 	}
@@ -151,7 +179,7 @@ func (s *Store) IndexBackfill(n int) (st IndexState, indexed int, err error) {
 		if p, err := killmail.ReadParties(rec); err != nil {
 			s.log.Warn("index: unreadable killmail", "killmail_id", id, "err", err)
 		} else {
-			addIndex(b, id, killmail.DayOf(p.Time), p)
+			x.add(b, id, killmail.DayOf(p.Time), p)
 		}
 		st.After = id
 		indexed++
@@ -160,7 +188,7 @@ func (s *Store) IndexBackfill(n int) (st IndexState, indexed int, err error) {
 		return st, indexed, err
 	}
 	st.Done = !ok
-	b.Set(keyIndex, indexValue(st), nil)
+	b.Set(x.key, x.value(st), nil)
 	// A lost batch is indexed again; only the end needs to be durable.
 	opt := pebble.NoSync
 	if st.Done {
@@ -170,7 +198,7 @@ func (s *Store) IndexBackfill(n int) (st IndexState, indexed int, err error) {
 		return st, indexed, err
 	}
 	if st.Done {
-		s.indexDone.Store(true)
+		x.done.Store(true)
 	}
 	return st, indexed, nil
 }
@@ -188,8 +216,9 @@ func (s *Store) LastID() (int64, error) {
 	return id, it.Close()
 }
 
-// index adds the index entries of a killmail being stored to b. A
-// killmail that cannot be read is stored without them.
+// index adds the entries of a killmail being stored to b, in the
+// participant index and in the search index. A killmail that cannot be
+// read is stored without them.
 func (s *Store) index(b *pebble.Batch, km Killmail) {
 	p, err := killmail.ReadParties(km.Record)
 	if err != nil {
@@ -197,6 +226,7 @@ func (s *Store) index(b *pebble.Batch, km Killmail) {
 		return
 	}
 	addIndex(b, km.ID, km.Day, p)
+	addSearchIndex(b, km.ID, km.Day, p)
 }
 
 // addIndex adds the entries of one killmail to b, each once.
@@ -232,18 +262,17 @@ func addIndex(b *pebble.Batch, id int64, day killmail.Day, p killmail.Parties) {
 }
 
 func putIndexKey(k []byte, kind Kind, entity int64, role Role, day killmail.Day, id int64) {
-	k[0] = prefixIndex
+	putKey(k, prefixIndex, kind, entity, role, day, id)
+}
+
+// putKey writes a 19-byte key of the participant or the search index.
+func putKey(k []byte, prefix byte, kind Kind, entity int64, role Role, day killmail.Day, id int64) {
+	k[0] = prefix
 	k[1] = byte(kind)
 	binary.BigEndian.PutUint32(k[2:], uint32(entity))
 	k[6] = byte(role)
 	binary.BigEndian.PutUint32(k[7:], uint32(day))
 	binary.BigEndian.PutUint64(k[11:], uint64(id))
-}
-
-func indexKey(kind Kind, entity int64, role Role, day killmail.Day, id int64) []byte {
-	k := make([]byte, 19)
-	putIndexKey(k, kind, entity, role, day, id)
-	return k
 }
 
 // Ref is a killmail in the index: its day and ID, the order of the index.
@@ -281,10 +310,33 @@ type IndexQuery struct {
 	Before *Ref
 }
 
+// indexRange is the keys of one entity and role over a period, or with
+// day set a period of the day index (d <day:4> <id:8>).
 type indexRange struct {
 	entity int64
 	role   Role
+	day    bool
 	lo, hi []byte
+}
+
+// ref reads the position of a key of the range.
+func (r indexRange) ref(k []byte) Ref {
+	if r.day {
+		return Ref{Day: killmail.Day(binary.BigEndian.Uint32(k[1:])), ID: int64(binary.BigEndian.Uint64(k[5:]))}
+	}
+	return refOf(k)
+}
+
+// keyAt returns the key of the range at a position.
+func (r indexRange) keyAt(ref Ref) []byte {
+	if r.day {
+		return dayKey(ref.Day, ref.ID)
+	}
+	k := make([]byte, 19)
+	copy(k, r.lo[:7])
+	binary.BigEndian.PutUint32(k[7:], uint32(ref.Day))
+	binary.BigEndian.PutUint64(k[11:], uint64(ref.ID))
+	return k
 }
 
 func (q IndexQuery) ranges() []indexRange {
@@ -292,22 +344,34 @@ func (q IndexQuery) ranges() []indexRange {
 	if len(roles) == 0 {
 		roles = []Role{Kill, Loss}
 	}
+	return keyRanges(prefixIndex, q.Kind, q.IDs, roles, q.From, q.To, q.Before)
+}
+
+// keyRanges returns a range of the participant or the search index for
+// each ID and role, over the days from and to (both included, zero is no
+// bound) and before the position before when it is set.
+func keyRanges(prefix byte, kind Kind, ids []int64, roles []Role, from, to killmail.Day, before *Ref) []indexRange {
 	var out []indexRange
 	seen := map[int64]bool{}
-	for _, id := range q.IDs {
+	key := func(id int64, role Role, day killmail.Day, kid int64) []byte {
+		k := make([]byte, 19)
+		putKey(k, prefix, kind, id, role, day, kid)
+		return k
+	}
+	for _, id := range ids {
 		if id <= 0 || id > math.MaxUint32 || seen[id] {
 			continue
 		}
 		seen[id] = true
 		for _, role := range roles {
-			r := indexRange{entity: id, role: role, lo: indexKey(q.Kind, id, role, q.From, 0)}
-			if q.To != 0 && q.To < math.MaxUint32 {
-				r.hi = indexKey(q.Kind, id, role, q.To+1, 0)
+			r := indexRange{entity: id, role: role, lo: key(id, role, from, 0)}
+			if to != 0 && to < math.MaxUint32 {
+				r.hi = key(id, role, to+1, 0)
 			} else {
 				r.hi = prefixBounds(r.lo[:7]).UpperBound
 			}
-			if q.Before != nil {
-				if b := indexKey(q.Kind, id, role, q.Before.Day, q.Before.ID); bytes.Compare(b, r.hi) < 0 {
+			if before != nil {
+				if b := key(id, role, before.Day, before.ID); bytes.Compare(b, r.hi) < 0 {
 					r.hi = b
 				}
 			}

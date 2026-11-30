@@ -195,6 +195,10 @@ func run() error {
 			if ist, err := st.IndexState(); err == nil && !ist.Done {
 				indexState["backfill_after_killmail_id"] = ist.After
 			}
+			searchState := map[string]any{"complete": st.SearchIndexComplete()}
+			if sst, err := st.SearchIndexState(); err == nil && !sst.Done {
+				searchState["backfill_after_killmail_id"] = sst.After
+			}
 			valuesState := map[string]any{"enabled": *values && *sdeURL != ""}
 			if vst, err := st.ValuesState(); err == nil {
 				valuesState["complete"] = vst.Done
@@ -207,7 +211,7 @@ func run() error {
 			if !sst.Done {
 				statsState["backfill_after_killmail_id"] = sst.After
 			}
-			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "values": valuesState, "stats": statsState}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "search_index": searchState, "values": valuesState, "stats": statsState}
 			if until := client.BlockedUntil(); !until.IsZero() {
 				out["r2z2_blocked_until"] = until.UTC()
 			}
@@ -362,10 +366,19 @@ func run() error {
 			errc <- fmt.Errorf("stats: %w", err)
 		}
 	})
+	// The two index backfills one after the other: both read every record.
 	ix := &ingest.Indexer{Store: st, Log: log.With("component", "index"), Metrics: im}
+	sx := &ingest.Indexer{Store: st, Log: log.With("component", "search-index"), Metrics: im, Search: true}
 	wg.Go(func() {
 		if err := ix.Run(ingestCtx); err != nil {
 			errc <- fmt.Errorf("index backfill: %w", err)
+			return
+		}
+		if ingestCtx.Err() != nil {
+			return
+		}
+		if err := sx.Run(ingestCtx); err != nil {
+			errc <- fmt.Errorf("search index backfill: %w", err)
 		}
 	})
 	if *history {

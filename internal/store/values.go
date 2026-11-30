@@ -167,7 +167,9 @@ type Computed struct {
 // PutComputed stores rewritten archived killmails and clears their pending
 // marks, with the walk's position when st is set. A killmail whose stored
 // copy no longer comes from the archive (the live feed or its backfill
-// replaced it meanwhile) keeps that copy.
+// replaced it meanwhile) keeps that copy. Only values change: the
+// participants, the system and the ships stay, so neither index gets new
+// entries here.
 func (s *Store) PutComputed(items []Computed, st *ValuesState) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

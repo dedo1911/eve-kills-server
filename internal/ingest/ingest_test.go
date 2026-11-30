@@ -442,6 +442,17 @@ func TestIndexer(t *testing.T) {
 	if err := x.Run(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	// The search index has its own walk.
+	if s.SearchIndexComplete() {
+		t.Fatal("search index complete before its backfill")
+	}
+	sx := &Indexer{Store: s, Log: quiet, Batch: 2, Metrics: m, Search: true}
+	if err := sx.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !s.SearchIndexComplete() {
+		t.Fatal("search index not complete")
+	}
 }
 
 func TestMetricsStartAtZero(t *testing.T) {

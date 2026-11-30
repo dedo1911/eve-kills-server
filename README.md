@@ -55,6 +55,9 @@ GET  /api/killID/{id}/                   the same as zKillboard answers it: [kil
 GET  /v1/killmails/batch?ids=1,2,3       killmails by ID, as one object keyed by ID
 POST /v1/killmails/batch                 same, body {"ids": [1, 2, 3]}
 GET  /v1/killmails?after=0&limit=1000    JSON Lines: the whole archive in ID order, a page at a time
+GET  /v1/killmails/search?systems=1,2    JSON Lines: killmails by system, ship, character, corporation,
+                                         alliance, time, value and flags, newest first
+POST /v1/killmails/search                same, body {"systems": [...], ...} or {"filters": [{...}, ...]}
 GET  /v1/days                            per UTC day: killmails stored, history import state
 GET  /v1/days/{YYYYMMDD}                 JSON Lines: every killmail of a UTC day (by killmail_time)
 GET  /v1/feed?after=SEQ&limit=&wait=30s  JSON Lines: the live feed as stored here
@@ -116,6 +119,42 @@ The seven `/v1/characters/` routes also answer under `/v1/corporations/` and
   archive is fully imported and indexed, `X-Complete` (or `complete` in the
   stats) is `false` and the answers can miss older killmails. NPCs and
   factions are not indexed.
+- **Search.** `/v1/killmails/search` lists the killmails matching a set of
+  conditions, newest first by day, then by ID. `systems`, `ships`,
+  `characters`, `corporations` and `alliances` take IDs, comma-separated in
+  the query string, arrays in a POST body. A killmail matches a list when it
+  has any of its IDs, and must match every list given. A ship is the
+  victim's (`ship_role=victim`), one an attacker flew (`attacker`) or either
+  (`any`, the default); `side=kill|loss|any` picks the role of the
+  characters, corporations and alliances as `type` does above. Each list is
+  a condition on the killmail, not on one party: `characters=1&ships=587`
+  is a killmail with character 1 on it and a ship of type 587 on it, flown
+  by anyone. `from` and `to` take a day, `YYYYMMDD`, or an RFC 3339 time
+  checked against `killmail_time`, both included. `min_value` and
+  `max_value` bound `zkb.totalValue`, and `solo`, `npc` and `awox` (`true`
+  or `false`) zKillboard's flags; an archived killmail the value pass has
+  not reached yet has none of them, so it counts as worth 0 and false on
+  all three. A POST body takes the same names, or `"filters": [{...},
+  ...]`, up to 20 sets of them, for the killmails matching any set: a
+  battle report, each system with its own window. A body with `filters`
+  takes no conditions beside it; `limit` and `before` stay at the top
+  level. A killmail comes once however many sets match it. One request
+  takes up to 500 IDs and 1000 index ranges (an ID is one range, or two with
+  both roles or sides), `limit` 1 to 1000, 100 by default. A set with no
+  list and no `from` would read the whole archive and is refused with a
+  400; with `from` and no list the search reads the day index.
+
+  The lists of a set are intersected on the indexes alone, each one jumping
+  past the killmails another lacks. Records are read only for the
+  killmails that match every list of a set, to send them and to check what
+  the indexes do not hold: exact times, value, flags. Nothing is asked of
+  ESI, the SDE or zKillboard. A page reads about 50,000 index entries and
+  records at most. When it stops there, or at `limit`, `X-More` is `true` and
+  `X-Next-Before` holds the last killmail it decided on, to pass as
+  `before`; so a page can be short, or empty, and not be the last. A client
+  goes on while `X-More` is `true`. `X-Complete` is `false` until the
+  history import has finished a pass and both the participant and the
+  search index are complete.
 - **All-time statistics.** `/stats/alltime` answers like eve-kill's
   `/characters/{id}/stats?type=alltime` (and `/corporations/{id}/stats/alltime`,
   `/alliances/{id}/stats/alltime`), so a client of eve-kill switches by
@@ -388,6 +427,13 @@ and the pod at its 2-CPU limit, indexed 27 million killmails in 15 to 18
 minutes (25,000 to 30,000 a second); the whole archive would take about an
 hour. `evekills_index_complete` turns 1 when it is done.
 
+The search index (solar systems and ship types, see Storage) is written
+with each killmail too, and a database filled before it existed is indexed
+by its own backfill: the same walk with its own position, started once the
+participant index is complete. It reads the same records, so it should take
+about as long, an hour for the whole archive (expected, not measured yet).
+`evekills_search_index_complete` turns 1 when it is done.
+
 The history import walks back to 2007: 6,930 days, about 30 GB downloaded,
 at about three seconds a day on the busy years. Expect seven to eight hours.
 The backfill shares the request budget with it, so its 100,000 files take
@@ -420,6 +466,10 @@ i <kind:1> <entity:4> <role:1> <day:4> <id:8>
                     participant index, empty value: kind is character,
                     corporation or alliance, role kill (attacker) or loss (victim)
 m index             index layout version, done flag and backfill position
+g <kind:1> <id:4> <role:1> <day:4> <id:8>
+                    search index, empty value: kind is solar system (role 0) or
+                    ship type, role kill (an attacker flew it) or loss (the victim's)
+m search-index      search index layout version, done flag and backfill position
 p <type:4>          zKillboard's price history of a type: fetch time, current price, days, prices
 v <id:8>            archived killmail waiting for its values, empty value
 m values            value pass version, done flag and walk position
@@ -445,6 +495,12 @@ killmail writes the same keys and the index never removes any. A new
 `indexVersion` in the code drops the index at the next start and builds it
 again.
 
+The search index has the same layout under its own prefix and state, so a
+new `searchIndexVersion` drops and rebuilds it alone, and a new
+`indexVersion` leaves it alone. A ship type that several attackers flew is
+one key. The value pass rewrites records but never the system or the
+ships, so it writes no entries.
+
 ### Size
 
 Measured on 878,000 real killmails (October and November 2026) after a full
@@ -460,6 +516,7 @@ in November 2026:
 | WAL, fixed | about 250 MB |
 | growth | about 1.6 GB a year (5 to 6 million killmails) |
 | participant index | at most about 6 GB |
+| search index | about 4 to 6 GB, estimated |
 | statistics | at most about 4 GB |
 
 The index was measured on two days (10 June 2025 and 18 November 2026,
@@ -467,6 +524,13 @@ The index was measured on two days (10 June 2025 and 18 November 2026,
 the characters and 63 with corporations and alliances, against 318 for the
 records. That is an upper bound: over the whole archive the keys of one
 entity sit closer together and compress better.
+
+The search index is not measured yet. It writes a key for the system, one
+for the victim's ship and one for each ship type among the attackers:
+about 4 to 6 keys a killmail. At the 10 bytes a key the characters took,
+that is 40 to 60 bytes a killmail, 4 to 6 GB over the archive, and less in
+practice: a system or a ship type has far more killmails than a character,
+so its keys sit closer together.
 
 The statistics were measured on 28 consecutive days of June 2025 (483,000
 killmails): 3.7 bytes a killmail for the totals, 11.7 for the ships and
@@ -589,6 +653,9 @@ On `ADMIN_ADDR`, `/metrics`:
 - `evekills_index_complete`, `evekills_index_backfill_after_killmail_id`,
   `evekills_index_backfill_target_killmail_id`, `evekills_index_backfill_killmails_total`:
   the backfill of the participant index
+- `evekills_search_index_complete`, `evekills_search_index_backfill_after_killmail_id`,
+  `evekills_search_index_backfill_target_killmail_id`,
+  `evekills_search_index_backfill_killmails_total`: the backfill of the search index
 - `evekills_values_killmails_total{result=computed|kept}`, `evekills_values_walk_after_killmail_id`,
   `evekills_values_walk_target_killmail_id`, `evekills_values_complete`: the value pass
 - `evekills_prices_types`, `evekills_prices_requests_total{code}`, `evekills_prices_blocked`:
