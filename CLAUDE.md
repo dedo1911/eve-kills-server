@@ -67,7 +67,7 @@ Italian on why.
 cmd/eve-kills-server   main: flags, the loops, the two HTTP servers
 internal/r2z2          R2Z2 client: shared rate limiter, Urgent priority, 403/429 hold
 internal/ingest        live feed, backfill, history import, value pass, stats backfill
-internal/store         Pebble keys, day and participant indexes, statistics, versions
+internal/store         Pebble keys, day, participant and search indexes, statistics, versions
 internal/stats         statistics records and the summing merge operator
 internal/killmail      killmail parsing and the stored record format
 internal/zkbvalue      zKillboard's value, points and flag code, ported from PHP
@@ -99,10 +99,10 @@ scripts/dashboard.py   the Grafana dashboard (uid eve-kills-server)
   records the merger's name in the database and refuses to open it with
   another. Renaming it locks both replicas out of their data.
 - **A version bump is hours of work in production.** `indexVersion`,
-  `valuesVersion` and `statsVersion` (`internal/store`) and `formatVersion`
-  (`internal/zkbprices`) start their rebuild or walk over on the next start:
-  about an hour for the index, many hours for the value pass and the
-  statistics on 96 million killmails. Bump one only when the stored data
+  `searchIndexVersion`, `valuesVersion` and `statsVersion` (`internal/store`)
+  and `formatVersion` (`internal/zkbprices`) start their rebuild or walk
+  over on the next start: about an hour for the index, many hours for the
+  value pass and the statistics on 96 million killmails. Bump one only when the stored data
   is really wrong, and say so in the commit.
 - **Keys are documented.** Every key prefix is listed in README's Storage
   section. A new one goes there, and must not collide with the others.

@@ -53,6 +53,8 @@ type Server struct {
 	names    Namer
 	mux      *http.ServeMux
 	metrics  *metrics
+	// searchExamine caps the entries one search page reads.
+	searchExamine int
 }
 
 // New builds the server.
@@ -75,6 +77,8 @@ func New(o Options) *Server {
 		names:    o.Names,
 		mux:      http.NewServeMux(),
 		metrics:  newMetrics(o.Registry, o.Store),
+
+		searchExamine: DefaultSearchExamine,
 	}
 	s.handle("GET /{$}", "index", s.index)
 	s.handle("GET /v1/meta", "meta", s.meta)
@@ -82,6 +86,8 @@ func New(o Options) *Server {
 	s.handle("GET /v1/killmails/{id}", "killmail", s.killmail)
 	s.handle("GET /v1/killmails/batch", "batch", s.batch)
 	s.handle("POST /v1/killmails/batch", "batch", s.batch)
+	s.handle("GET /v1/killmails/search", "search", s.search)
+	s.handle("POST /v1/killmails/search", "search", s.search)
 	s.handle("GET /v1/days", "days", s.days)
 	s.handle("GET /v1/days/{day}", "day", s.day)
 	s.handle("GET /v1/feed", "feed", s.feed)
@@ -120,7 +126,7 @@ func (s *Server) handle(pattern, route string, h http.HandlerFunc) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Access-Control-Allow-Origin", "*")
-	h.Set("Access-Control-Expose-Headers", "X-Next-After, X-Next-Before, X-Last-Sequence, X-Complete")
+	h.Set("Access-Control-Expose-Headers", "X-Next-After, X-Next-Before, X-More, X-Last-Sequence, X-Complete")
 	if r.Method == http.MethodOptions {
 		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST")
 		h.Set("Access-Control-Allow-Headers", "Content-Type")

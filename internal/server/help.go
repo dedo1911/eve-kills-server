@@ -23,6 +23,16 @@ GET  /v1/killmails/batch?ids=1,2,3    killmails by ID, as one object keyed by ID
 POST /v1/killmails/batch              same, body {"ids": [1, 2, 3]}
 GET  /v1/killmails?after=0&limit=1000 JSON Lines: the whole archive in ID order, page by page;
                                       X-Next-After is the after of the next page
+GET  /v1/killmails/search?systems=30000142&from=20261120
+                                      JSON Lines: killmails matching every list given, newest
+                                      first: systems, ships (ship_role=victim|attacker|any),
+                                      characters, corporations, alliances (side=kill|loss|any),
+                                      from/to=YYYYMMDD or RFC 3339, min_value, max_value,
+                                      solo, npc, awox, limit (100, at most 1000), before;
+                                      a short or empty page is not the last while X-More is
+                                      true, go on with before=X-Next-Before
+POST /v1/killmails/search             same, body {"systems": [...], ...}, or
+                                      {"filters": [{...}, {...}]} for any of several sets
 GET  /v1/days                         per UTC day: killmails stored, history import state
 GET  /v1/days/{YYYYMMDD}              JSON Lines: every killmail of a UTC day (by killmail_time)
 GET  /v1/feed?after=SEQ&wait=30s      JSON Lines: the R2Z2 live feed as stored here, one

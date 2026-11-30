@@ -17,6 +17,8 @@
 //	n <id:8>            name cache of the compatibility layer, JSON
 //	i ...               who was on each killmail, see index.go
 //	m index             how far the index backfill has got
+//	g ...               the solar system and ship types of each killmail, see search.go
+//	m search-index      how far the search index backfill has got
 //	p, v, m values      computed values of archived killmails, see values.go
 //	t, r, u, y          statistics per character, corporation and alliance (package stats)
 //	x, m stats          which killmails the statistics count, see stats.go
@@ -131,7 +133,8 @@ type Store struct {
 	changedMu sync.Mutex
 	changed   chan struct{}
 
-	indexDone atomic.Bool
+	indexDone  atomic.Bool
+	searchDone atomic.Bool
 
 	statsDone  atomic.Bool
 	statsAfter atomic.Int64
@@ -174,6 +177,10 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, err
 	}
 	if err := s.openIndex(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openSearchIndex(); err != nil {
 		db.Close()
 		return nil, err
 	}
