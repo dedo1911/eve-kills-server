@@ -483,6 +483,14 @@ func TestMetricsStartAtZero(t *testing.T) {
 			t.Errorf("%s: present %v at zero %v", want, ok, zero)
 		}
 	}
+	prices := counts(t, reg)
+	for _, source := range []string{"value", "live", "walk"} {
+		for _, result := range []string{"written", "missing", "kept"} {
+			if n, ok := prices[source+"/"+result]; !ok || n != 0 {
+				t.Errorf("evekills_killmail_prices_total %s/%s: present %v value %v", source, result, ok, n)
+			}
+		}
+	}
 }
 
 func TestValuer(t *testing.T) {
@@ -516,7 +524,7 @@ func TestValuer(t *testing.T) {
 	s.PutLive(rec(12, "2020-06-01T12:00:00Z", `{"hash":"c","totalValue":7}`), 1, 1, 2)
 	// Stored before the value pass existed: no pending mark, only the walk finds it.
 	s.PutHistory([]store.Killmail{rec(13, "2020-06-01T13:00:00Z", `{"hash":"d"}`)})
-	if err := s.PutComputed([]store.Computed{{ID: 13}}, nil); err != nil { // drops the mark only
+	if _, err := s.PutComputed([]store.Computed{{ID: 13}}, nil); err != nil { // drops the mark only
 		t.Fatal(err)
 	}
 

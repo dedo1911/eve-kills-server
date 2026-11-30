@@ -7,7 +7,8 @@ import (
 	"github.com/cockroachdb/pebble/v2"
 )
 
-// Computed values of archived killmails (see package zkbvalue):
+// Computed values of archived killmails (see package zkbvalue), and in
+// PutComputed the prices of their lines (prices.go):
 //
 //	p <type:4>    zKillboard's price history of a type (zkbprices.Encode)
 //	v <id:8>      an archived killmail stored after the value pass walked
@@ -157,11 +158,13 @@ func (s *Store) PendingValues(limit int) ([]int64, error) {
 	return out, it.Error()
 }
 
-// Computed is a killmail rewritten with values. A nil Record only clears
-// its pending mark.
+// Computed is a killmail rewritten with values, and the prices of its
+// lines the values were summed from. A nil Record only clears its pending
+// mark.
 type Computed struct {
 	ID     int64
 	Record []byte
+	Prices map[int32]float64
 }
 
 // PutComputed stores rewritten archived killmails and clears their pending
@@ -169,22 +172,41 @@ type Computed struct {
 // copy no longer comes from the archive (the live feed or its backfill
 // replaced it meanwhile) keeps that copy. Only values change: the
 // participants, the system and the ships stay, so neither index gets new
-// entries here.
-func (s *Store) PutComputed(items []Computed, st *ValuesState) error {
+// entries here. The prices go in the same batch as the record, and only
+// with it, unless the killmail already has prices (see PutPrices).
+func (s *Store) PutComputed(items []Computed, st *ValuesState) (PricesResult, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	b := s.db.NewBatch()
 	defer b.Close()
+	var res PricesResult
+	var cleared int64
 	for _, c := range items {
 		if c.Record != nil {
 			old, src, known, err := s.current(c.ID)
 			if err != nil {
-				return err
+				return PricesResult{}, err
 			}
 			if known && src == SourceHistory {
 				b.Set(killmailKey(c.ID), encodeRecord(SourceHistory, c.Record), nil)
 				if err := s.statsReplace(b, c.ID, old, c.Record); err != nil {
-					return err
+					return PricesResult{}, err
+				}
+				if c.Prices != nil {
+					written, err := s.setPrices(b, c.ID, c.Prices)
+					if err != nil {
+						return PricesResult{}, err
+					}
+					if written {
+						res.Written++
+					} else {
+						res.Kept++
+					}
+					n, err := s.clearMark(b, c.ID)
+					if err != nil {
+						return PricesResult{}, err
+					}
+					cleared += n
 				}
 			}
 		}
@@ -197,7 +219,11 @@ func (s *Store) PutComputed(items []Computed, st *ValuesState) error {
 			opt = pebble.Sync
 		}
 	}
-	return b.Commit(opt)
+	if err := b.Commit(opt); err != nil {
+		return PricesResult{}, err
+	}
+	s.pricesMarked.Add(-cleared)
+	return res, nil
 }
 
 func priceKey(typeID int32) []byte {

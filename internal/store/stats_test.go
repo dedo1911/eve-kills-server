@@ -72,7 +72,7 @@ func TestStats(t *testing.T) {
 
 	// The archive's copy of 10 gets values: the totals move by the
 	// difference, nothing is counted twice.
-	err := s.PutComputed([]Computed{{ID: 10, Record: statKill(t, 10, today, `{"hash":"a","totalValue":2000,"points":3,"npc":false,"solo":true}`).Record}}, nil)
+	_, err := s.PutComputed([]Computed{{ID: 10, Record: statKill(t, 10, today, `{"hash":"a","totalValue":2000,"points":3,"npc":false,"solo":true}`).Record}}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -108,7 +108,7 @@ func TestStatsBackfill(t *testing.T) {
 	// Stored meanwhile, before and after the backfill's position.
 	s.PutHistory([]Killmail{statKill(t, 20, "2020-06-01T10:30:00Z", `{"totalValue":200}`), statKill(t, 40, "2020-06-01T12:00:00Z", `{"totalValue":400}`)})
 	// 30 gets a new copy before the backfill counts it: left to the backfill.
-	if err := s.PutComputed([]Computed{{ID: 30, Record: statKill(t, 30, "2020-06-01T11:00:00Z", `{"totalValue":333}`).Record}}, nil); err != nil {
+	if _, err := s.PutComputed([]Computed{{ID: 30, Record: statKill(t, 30, "2020-06-01T11:00:00Z", `{"totalValue":333}`).Record}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got := totals(t, s, stats.Character, 1); got[stats.Losses] != 2 {

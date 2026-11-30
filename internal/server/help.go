@@ -62,6 +62,11 @@ GET  /ephemeral/sequence.json         R2Z2-compatible: the newest sequence store
 GET  /ephemeral/{seq}.json            R2Z2-compatible: one file of the feed, as R2Z2 serves it,
                                       so an R2Z2 client moves over by changing its base URL
 
+prices=true on /v1/killmails/{id}, batch, /v1/killmails, search, /v1/days/{day},
+/v1/feed and the /killmails lists adds "prices": {"<typeID>": isk, ...} to zkb:
+the price of one unit of the hull and of every item type, at the kill's time,
+by zKillboard's rule, once computed (seconds after a live killmail arrives).
+
 JSON Lines and batch answers are gzipped for clients that accept it.
 
 Try: /v1/killmails/100386926

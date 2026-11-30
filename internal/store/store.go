@@ -20,6 +20,7 @@
 //	g ...               the solar system and ship types of each killmail, see search.go
 //	m search-index      how far the search index backfill has got
 //	p, v, m values      computed values of archived killmails, see values.go
+//	q, a, m prices      the price of every item line of a killmail, see prices.go
 //	t, r, u, y          statistics per character, corporation and alliance (package stats)
 //	x, m stats          which killmails the statistics count, see stats.go
 //
@@ -138,6 +139,9 @@ type Store struct {
 
 	statsDone  atomic.Bool
 	statsAfter atomic.Int64
+
+	// pricesMarked counts the killmails waiting for their prices (a keys).
+	pricesMarked atomic.Int64
 }
 
 // Open opens or creates the database in dir.
@@ -189,6 +193,10 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, err
 	}
 	if err := s.openStats(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openPrices(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -291,10 +299,16 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 	written = !(keepLive && known && src == SourceLive)
 	b := s.db.NewBatch()
 	defer b.Close()
+	var marked int64
 	if written {
 		b.Set(killmailKey(km.ID), encodeRecord(SourceLive, km.Record), nil)
 		b.Set(dayKey(km.Day, km.ID), nil, nil)
 		s.index(b, km)
+		// Its prices are computed apart (ingest.Valuer): the feed does not
+		// wait on zKillboard.
+		if marked, err = s.markForPrices(b, km.ID); err != nil {
+			return false, false, err
+		}
 		if known {
 			if err := s.statsReplace(b, km.ID, old, km.Record); err != nil {
 				return false, false, err
@@ -317,6 +331,7 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 		return false, false, err
 	}
 	s.applyCounts(delta)
+	s.pricesMarked.Add(marked)
 	if seq > s.lastSeq.Load() {
 		s.lastSeq.Store(seq)
 		s.lastUploaded.Store(uploadedAt)

@@ -175,6 +175,10 @@ func (s *Server) killmail(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	prices, ok := pricesFlag(w, r)
+	if !ok {
+		return
+	}
 	rec, _, found, err := s.store.Get(id)
 	if err != nil {
 		s.fail(w, r, err)
@@ -187,7 +191,7 @@ func (s *Server) killmail(w http.ResponseWriter, r *http.Request) {
 	s.metrics.killmails.Add(1)
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.Write(rec)
+	w.Write(s.withPrices(prices, id, rec))
 }
 
 // zkillKillID answers like https://zkillboard.com/api/killID/{id}/: an
@@ -218,6 +222,10 @@ func (s *Server) zkillKillID(w http.ResponseWriter, r *http.Request) {
 // batch answers an object from each ID found to its record, in the order
 // asked; IDs not found are left out.
 func (s *Server) batch(w http.ResponseWriter, r *http.Request) {
+	prices, ok := pricesFlag(w, r)
+	if !ok {
+		return
+	}
 	var ids []int64
 	if r.Method == http.MethodPost {
 		var body struct {
@@ -278,7 +286,7 @@ func (s *Server) batch(w http.ResponseWriter, r *http.Request) {
 			out.WriteByte(',')
 		}
 		out.WriteString(`"` + strconv.FormatInt(id, 10) + `":`)
-		out.Write(rec)
+		out.Write(s.withPrices(prices, id, rec))
 		n++
 	}
 	out.WriteByte('}')
@@ -294,6 +302,10 @@ func (s *Server) killmails(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	limit, ok := pageSize(w, q.Get("limit"))
+	if !ok {
+		return
+	}
+	prices, ok := pricesFlag(w, r)
 	if !ok {
 		return
 	}
@@ -317,7 +329,7 @@ func (s *Server) killmails(w http.ResponseWriter, r *http.Request) {
 	out := s.compressed(w, r, "application/x-ndjson")
 	defer out.Close()
 	for _, row := range rows {
-		out.Write(row.rec)
+		out.Write(s.withPrices(prices, row.id, row.rec))
 		out.WriteByte('\n')
 	}
 	s.metrics.killmails.Add(float64(len(rows)))
@@ -365,12 +377,16 @@ func (s *Server) day(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	prices, ok := pricesFlag(w, r)
+	if !ok {
+		return
+	}
 	w.Header().Set("Cache-Control", "public, max-age=300")
 	out := s.compressed(w, r, "application/x-ndjson")
 	n := 0
 	err = s.store.ScanDay(day, func(id int64, rec []byte) error {
 		n++
-		if _, err := out.Write(rec); err != nil {
+		if _, err := out.Write(s.withPrices(prices, id, rec)); err != nil {
 			return err
 		}
 		return out.WriteByte('\n')
@@ -409,6 +425,10 @@ func (s *Server) feed(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	prices, ok := pricesFlag(w, r)
+	if !ok {
+		return
+	}
 	var wait time.Duration
 	if v := q.Get("wait"); v != "" {
 		d, err := time.ParseDuration(v)
@@ -426,7 +446,7 @@ func (s *Server) feed(w http.ResponseWriter, r *http.Request) {
 	var lines [][]byte
 	scan := func() error {
 		return s.store.ScanFeed(after, limit, func(e store.FeedEntry) error {
-			b, err := json.Marshal(feedLine{Sequence: e.Sequence, UploadedAt: e.UploadedAt, Killmail: e.Record})
+			b, err := json.Marshal(feedLine{Sequence: e.Sequence, UploadedAt: e.UploadedAt, Killmail: s.withPrices(prices, e.ID, e.Record)})
 			if err != nil {
 				return err
 			}

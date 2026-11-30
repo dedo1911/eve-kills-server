@@ -43,6 +43,10 @@ type Metrics struct {
 	priceTypes        prometheus.Gauge
 	priceRequests     *prometheus.CounterVec
 	priceBlocked      prometheus.Gauge
+	linePrices        *prometheus.CounterVec
+	linePricesAfter   prometheus.Gauge
+	linePricesTarget  prometheus.Gauge
+	linePricesDone    prometheus.Gauge
 	statsDone         prometheus.Gauge
 	statsAfter        prometheus.Gauge
 	statsTarget       prometheus.Gauge
@@ -186,6 +190,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_prices_blocked",
 			Help: "1 while every request to zKillboard's price API is held after a 429 or a 403.",
 		}),
+		linePrices: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_killmail_prices_total",
+			Help: "Killmails whose item line prices were computed, by source (value: the value pass, with an archived killmail's values; live: a killmail from the live feed or its backfill; walk: the walk over the killmails stored before the prices existed) and result (written; missing: a type had no price history to be had, tried again later; kept: the killmail had its prices already).",
+		}, []string{"source", "result"}),
+		linePricesAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_killmail_prices_walk_after_killmail_id",
+			Help: "The last killmail ID the prices walk has walked past; it walks the killmails stored before the prices existed, in ID order.",
+		}),
+		linePricesTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_killmail_prices_walk_target_killmail_id",
+			Help: "The highest killmail ID stored when the prices walk started: where it ends.",
+		}),
+		linePricesDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_killmail_prices_complete",
+			Help: "1 once the prices walk has walked every stored killmail; later ones are priced as they come.",
+		}),
 		statsDone: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "evekills_stats_complete",
 			Help: "1 once every stored killmail is in the statistics per character, corporation and alliance.",
@@ -213,6 +233,11 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	zero(m.historyKillmails, "new", "known", "invalid")
 	zero(m.backfillKillmails, "stored", "kept")
 	zero(m.valuesKillmails, "computed", "kept")
+	for _, source := range []string{"value", "live", "walk"} {
+		for _, result := range []string{"written", "missing", "kept"} {
+			m.linePrices.WithLabelValues(source, result)
+		}
+	}
 	if reg != nil {
 		reg.MustRegister(m.requests, m.reqTime, m.liveNext, m.livePointer, m.liveKillmails, m.liveSkipped,
 			m.liveUploaded, m.historyDays, m.historyKillmails, m.historyPending, m.historyLastSync,
@@ -221,6 +246,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.indexDone, m.indexAfter, m.indexTarget, m.indexKillmails,
 			m.searchDone, m.searchAfter, m.searchTarget, m.searchKillmails,
 			m.valuesKillmails, m.valuesAfter, m.valuesTarget, m.valuesDone, m.priceTypes, m.priceRequests, m.priceBlocked,
+			m.linePrices, m.linePricesAfter, m.linePricesTarget, m.linePricesDone,
 			m.statsDone, m.statsAfter, m.statsTarget, m.statsKillmails)
 	}
 	return m
@@ -253,4 +279,10 @@ func (m *Metrics) ObserveRequest(kind string, status int, took time.Duration) {
 	} else if status != 0 {
 		m.blocked.Set(0)
 	}
+}
+
+// addPrices counts what a write did with the prices of one source.
+func (m *Metrics) addPrices(source string, written, kept int) {
+	m.linePrices.WithLabelValues(source, "written").Add(float64(written))
+	m.linePrices.WithLabelValues(source, "kept").Add(float64(kept))
 }

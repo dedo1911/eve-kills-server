@@ -129,11 +129,13 @@ var (
 		"Block cache misses since the start.", nil, nil)
 	descCacheBytes = prometheus.NewDesc("evekills_store_block_cache_bytes",
 		"Bytes in the block cache.", nil, nil)
+	descPricesPending = prometheus.NewDesc("evekills_killmail_prices_pending",
+		"Killmails from the live feed or its backfill waiting for the prices of their item lines.", nil, nil)
 )
 
 func (c *storeCollector) Describe(ch chan<- *prometheus.Desc) {
 	for _, d := range []*prometheus.Desc{descKillmails, descDays, descDisk, descTables, descReadAmp,
-		descCompactions, descCacheHits, descCacheMisses, descCacheBytes} {
+		descCompactions, descCacheHits, descCacheMisses, descCacheBytes, descPricesPending} {
 		ch <- d
 	}
 }
@@ -141,6 +143,7 @@ func (c *storeCollector) Describe(ch chan<- *prometheus.Desc) {
 func (c *storeCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(descKillmails, prometheus.GaugeValue, float64(c.st.Total()))
 	ch <- prometheus.MustNewConstMetric(descDays, prometheus.GaugeValue, float64(len(c.st.Counts())))
+	ch <- prometheus.MustNewConstMetric(descPricesPending, prometheus.GaugeValue, float64(c.st.PricesPending()))
 	m := c.st.Metrics()
 	ch <- prometheus.MustNewConstMetric(descDisk, prometheus.GaugeValue, float64(m.DiskSpaceUsage()))
 	ch <- prometheus.MustNewConstMetric(descTables, prometheus.GaugeValue, float64(m.Total().TablesCount))
