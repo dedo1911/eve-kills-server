@@ -169,15 +169,21 @@ stat(20, 4, "Days to import", "Days whose count in totals.json differs from the 
      f"max({m('evekills_history_pending_days')})", "short", 0,
      [{"color": OK, "value": None}, {"color": WARN, "value": 3}, {"color": BAD, "value": 100}])
 y[0] += 4
-gauge(0, 8, "Archive indexed by replica", "Killmails stored over zKillboard's total, per replica.",
+gauge(0, 6, "Archive indexed by replica", "Killmails stored over zKillboard's total, per replica.",
       f"{m('evekills_store_killmails')} / on (pod) {m('evekills_history_zkill_killmails')}")
-gauge(8, 8, "Days imported by replica", "Days imported over the days in totals.json, per replica.",
+gauge(6, 6, "Days imported by replica", "Days imported over the days in totals.json, per replica.",
       f"{m('evekills_history_days_imported')} / on (pod) {m('evekills_history_zkill_days')}")
-gauge(16, 8, "Participant index by replica", "How far the backfill of the character, corporation and "
+gauge(12, 6, "Participant index by replica", "How far the backfill of the character, corporation and "
       "alliance index has got, by killmail ID, per replica. Killmails stored since the index exists are "
       "indexed as they come; at 100% the lists and counts cover every stored killmail.",
       f"({m('evekills_index_complete')} == 1) or on (pod) clamp_max({m('evekills_index_backfill_after_killmail_id')}"
       f" / on (pod) {m('evekills_index_backfill_target_killmail_id')}, 1)")
+gauge(18, 6, "Search index by replica", "How far the backfill of the system and ship type index behind "
+      "/v1/killmails/search has got, by killmail ID, per replica. It starts once the participant index is "
+      "done; until 100% a search answers X-Complete: false and can miss older killmails.",
+      f"({m('evekills_search_index_complete')} == 1) or on (pod) clamp_max("
+      f"{m('evekills_search_index_backfill_after_killmail_id')}"
+      f" / on (pod) {m('evekills_search_index_backfill_target_killmail_id')}, 1)")
 y[0] += 4
 ts(0, 12, "Killmails stored", "Per replica, with zKillboard's total for reference.",
    [target(f"sum by (pod) ({m('evekills_store_killmails')})", "{{pod}}"),
@@ -188,6 +194,15 @@ ts(12, 12, "Import rate", "Killmails stored per second, by source: the archive, 
     target(f"sum by (pod) ({rate('evekills_live_killmails_total', 'result=\"new\"')})", "{{pod}} live", "B"),
     target(f"sum by (pod) ({rate('evekills_backfill_killmails_total', 'result=\"stored\"')})", "{{pod}} backfill", "C")],
    "short")
+y[0] += 8
+ts(0, 12, "Index backfills", "Stored killmails walked per second by the backfills that index what was "
+   "stored before an index existed: participants, then search. Zero once both are done.",
+   [target(f"sum by (pod) ({rate('evekills_index_backfill_killmails_total')})", "{{pod}} participants"),
+    target(f"sum by (pod) ({rate('evekills_search_index_backfill_killmails_total')})", "{{pod}} search", "B")],
+   "short")
+ts(12, 12, "Searches", "Requests to /v1/killmails/search by status, all replicas.",
+   [target(f"sum by (code) ({rate('evekills_requests_total', 'route=\"search\"')})", "{{code}}")],
+   "reqps", stack=True)
 y[0] += 8
 ts(0, 8, "Days imported per hour", "Days of the archive imported, by result. missing: R2Z2 had no file.",
    [target(f"sum by (result) (increase({m('evekills_history_days_total')}[1h]))", "{{result}}")],
