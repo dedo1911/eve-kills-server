@@ -120,3 +120,54 @@ func TestInsertPrices(t *testing.T) {
 		}
 	}
 }
+
+// TestPricesCacheControl: an answer to prices=true where a killmail has no
+// prices yet is cached for seconds, not minutes; the others keep their
+// header.
+func TestPricesCacheControl(t *testing.T) {
+	ts, st := setup(t)
+	st.PutPrices([]store.Priced{{ID: 103, Prices: map[int32]float64{587: 1}}, {ID: 100, Prices: map[int32]float64{587: 1}}}, nil)
+	cc := func(url string) string {
+		t.Helper()
+		resp, body := get(t, url)
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s: %d %s", url, resp.StatusCode, body)
+		}
+		return resp.Header.Get("Cache-Control")
+	}
+	for url, want := range map[string]string{
+		"/v1/killmails/103?prices=true": "public, max-age=300",
+		"/v1/killmails/101?prices=true": "public, max-age=10",
+		"/v1/killmails/101":             "public, max-age=300",
+		"/v1/days/20261123?prices=true": "public, max-age=10", // 101 has none
+		"/v1/days/20261123":             "public, max-age=300",
+	} {
+		if got := cc(ts.URL + url); got != want {
+			t.Errorf("%s: %q, want %q", url, got, want)
+		}
+	}
+	st.PutPrices([]store.Priced{{ID: 101, Prices: map[int32]float64{587: 1}}}, nil)
+	if got := cc(ts.URL + "/v1/days/20261123?prices=true"); got != "public, max-age=300" {
+		t.Errorf("day all priced: %q", got)
+	}
+
+	ts, _, st = setupSearch(t)
+	if got := cc(ts.URL + "/v1/characters/2/killmails?prices=true"); got != "public, max-age=10" {
+		t.Errorf("entity, unpriced: %q", got)
+	}
+	if got := cc(ts.URL + "/v1/killmails/search?systems=142&prices=true"); got != "public, max-age=10" {
+		t.Errorf("search, unpriced: %q", got)
+	}
+	for id := int64(100); id <= 105; id++ {
+		st.PutPrices([]store.Priced{{ID: id, Prices: map[int32]float64{587: 1}}}, nil)
+	}
+	if got := cc(ts.URL + "/v1/characters/2/killmails?prices=true"); got != "public, max-age=60" {
+		t.Errorf("entity, priced: %q", got)
+	}
+	if got := cc(ts.URL + "/v1/killmails/search?systems=142&prices=true"); got != "public, max-age=60" {
+		t.Errorf("search, priced: %q", got)
+	}
+	if got := cc(ts.URL + "/v1/killmails/search?systems=142"); got != "public, max-age=60" {
+		t.Errorf("search, no flag: %q", got)
+	}
+}

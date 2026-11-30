@@ -190,8 +190,9 @@ func (s *Server) killmail(w http.ResponseWriter, r *http.Request) {
 	}
 	s.metrics.killmails.Add(1)
 	w.Header().Set("Content-Type", "application/json")
-	w.Header().Set("Cache-Control", "public, max-age=300")
-	w.Write(s.withPrices(prices, id, rec))
+	rec, all := s.pricedRecord(prices, id, rec)
+	w.Header().Set("Cache-Control", cacheControl("public, max-age=300", all))
+	w.Write(rec)
 }
 
 // zkillKillID answers like https://zkillboard.com/api/killID/{id}/: an
@@ -381,7 +382,16 @@ func (s *Server) day(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	all := true
+	if prices {
+		// The header goes before the body: check the prices first, one
+		// read of the q key per killmail.
+		if all, err = s.store.DayPriced(day); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+	}
+	w.Header().Set("Cache-Control", cacheControl("public, max-age=300", all))
 	out := s.compressed(w, r, "application/x-ndjson")
 	n := 0
 	err = s.store.ScanDay(day, func(id int64, rec []byte) error {

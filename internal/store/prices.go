@@ -7,23 +7,29 @@ import (
 	"math"
 	"sort"
 	"strconv"
+	"time"
 
 	"github.com/cockroachdb/pebble/v2"
+
+	"github.com/dedo1911/eve-kills-server/internal/killmail"
 )
 
 // The price of every item line of a killmail (see zkbvalue.Pricer.Prices):
 //
 //	q <id:8>      the prices: <format:1> <n:uvarint>, then n times
 //	              <type delta:uvarint> <cents:uvarint>, types ascending
-//	a <id:8>      a killmail from the live feed or its backfill waiting
-//	              for its prices; empty value
+//	a <id:8>      a killmail waiting for its prices: one from the live feed
+//	              or its backfill (empty value), or one whose prices failed
+//	              (<attempts:1> <next try:8 unix seconds>)
 //	m prices      <version:1> <done:1> <after:8>: how far the walk over
 //	              the killmails stored before the prices existed has got
 //
 // A killmail gets its q once and keeps it: whoever writes it first (the
 // value pass with an archived killmail's values, the pricing of a live
 // killmail, or the walk) wins, and a later write only clears the mark.
-// q is written only when every type has a price.
+// q is written only when every type has a price. A killmail whose prices
+// fail is marked with its attempts and tried again later, and given up
+// after a few attempts (package ingest decides when).
 
 const (
 	prefixLinePrices   = 'q'
@@ -215,6 +221,32 @@ func (s *Store) Prices(id int64) ([]byte, bool, error) {
 	return append([]byte(nil), v...), true, nil
 }
 
+// DayPriced reports whether every killmail of a day has its prices.
+func (s *Store) DayPriced(day killmail.Day) (bool, error) {
+	var prefix [5]byte
+	prefix[0] = prefixDay
+	binary.BigEndian.PutUint32(prefix[1:], uint32(day))
+	it, err := s.db.NewIter(prefixBounds(prefix[:]))
+	if err != nil {
+		return false, err
+	}
+	defer it.Close()
+	for it.First(); it.Valid(); it.Next() {
+		k := it.Key()
+		if len(k) != 13 {
+			continue
+		}
+		ok, err := s.HasPrices(int64(binary.BigEndian.Uint64(k[5:])))
+		if err != nil || !ok {
+			return false, err
+		}
+	}
+	return true, it.Error()
+}
+
+// Marked reports whether a killmail waits for its prices.
+func (s *Store) Marked(id int64) (bool, error) { return s.has(marksKey(id)) }
+
 // HasPrices reports whether a killmail has its prices.
 func (s *Store) HasPrices(id int64) (bool, error) { return s.has(linePricesKey(id)) }
 
@@ -230,28 +262,61 @@ func (s *Store) has(key []byte) (bool, error) {
 	return true, nil
 }
 
-// MarkedForPrices returns up to limit killmail IDs above after that wait
-// for their prices, in ID order.
-func (s *Store) MarkedForPrices(after int64, limit int) ([]int64, error) {
+// Mark is a killmail waiting for its prices.
+type Mark struct {
+	ID int64
+	// Retry is zero for a killmail never tried.
+	Retry PriceRetry
+}
+
+// PriceRetry is how many times the prices of a killmail failed, and when
+// to try again.
+type PriceRetry struct {
+	Attempts int
+	Next     time.Time
+}
+
+func (r PriceRetry) value() []byte {
+	if r.Attempts <= 0 {
+		return nil
+	}
+	v := make([]byte, 9)
+	v[0] = byte(min(r.Attempts, 255))
+	binary.BigEndian.PutUint64(v[1:], uint64(r.Next.Unix()))
+	return v
+}
+
+func readRetry(v []byte) PriceRetry {
+	if len(v) != 9 {
+		return PriceRetry{}
+	}
+	return PriceRetry{Attempts: int(v[0]), Next: time.Unix(int64(binary.BigEndian.Uint64(v[1:])), 0)}
+}
+
+// MarkedForPrices returns up to limit killmails above after that wait for
+// their prices, in ID order.
+func (s *Store) MarkedForPrices(after int64, limit int) ([]Mark, error) {
 	it, err := s.db.NewIter(prefixBounds([]byte{prefixPricesMarked}))
 	if err != nil {
 		return nil, err
 	}
 	defer it.Close()
-	var out []int64
+	var out []Mark
 	for ok := it.SeekGE(marksKey(after + 1)); ok && len(out) < limit; ok = it.Next() {
 		if k := it.Key(); len(k) == 9 {
-			out = append(out, int64(binary.BigEndian.Uint64(k[1:])))
+			out = append(out, Mark{ID: int64(binary.BigEndian.Uint64(k[1:])), Retry: readRetry(it.Value())})
 		}
 	}
 	return out, it.Error()
 }
 
-// Priced is the prices of a killmail to store. Nil Prices only clears its
-// mark (the killmail is gone or cannot be read).
+// Priced is the prices of a killmail to store. With nil Prices, a Retry
+// with attempts marks the killmail to be tried again then, and none only
+// clears its mark (the killmail is gone, cannot be read, or is given up).
 type Priced struct {
 	ID     int64
 	Prices map[int32]float64
+	Retry  PriceRetry
 }
 
 // PricesResult counts what a write did with the prices it was given.
@@ -272,7 +337,17 @@ func (s *Store) PutPrices(items []Priced, st *PricesState) (PricesResult, error)
 	defer b.Close()
 	var res PricesResult
 	var cleared int64
+	changed := false
 	for _, it := range items {
+		if it.Prices == nil && it.Retry.Attempts > 0 {
+			n, err := s.setMark(b, it.ID, it.Retry)
+			if err != nil {
+				return PricesResult{}, err
+			}
+			cleared -= n
+			changed = true
+			continue
+		}
 		if it.Prices != nil {
 			written, err := s.setPrices(b, it.ID, it.Prices)
 			if err != nil {
@@ -291,7 +366,7 @@ func (s *Store) PutPrices(items []Priced, st *PricesState) (PricesResult, error)
 		cleared += n
 	}
 	opt := pebble.NoSync
-	if cleared > 0 || res.Written > 0 {
+	if cleared != 0 || res.Written > 0 || changed {
 		opt = pebble.Sync
 	}
 	if st != nil {
@@ -333,6 +408,28 @@ func (s *Store) clearMark(b *pebble.Batch, id int64) (int64, error) {
 		return 0, err
 	}
 	b.Delete(key, nil)
+	return 1, nil
+}
+
+// setMark marks a killmail without prices to be tried again, returning 1
+// if it had no mark; one that has prices gets its mark cleared instead
+// (-1 if it had one). Called with mu held.
+func (s *Store) setMark(b *pebble.Batch, id int64, r PriceRetry) (int64, error) {
+	if priced, err := s.has(linePricesKey(id)); err != nil {
+		return 0, err
+	} else if priced {
+		n, err := s.clearMark(b, id)
+		return -n, err
+	}
+	key := marksKey(id)
+	marked, err := s.has(key)
+	if err != nil {
+		return 0, err
+	}
+	b.Set(key, r.value(), nil)
+	if marked {
+		return 0, nil
+	}
 	return 1, nil
 }
 

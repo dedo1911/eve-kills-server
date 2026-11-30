@@ -3,7 +3,21 @@ package store
 import (
 	"reflect"
 	"testing"
+	"time"
 )
+
+func markIDs(t *testing.T, s *Store, after int64) []int64 {
+	t.Helper()
+	marks, err := s.MarkedForPrices(after, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var ids []int64
+	for _, m := range marks {
+		ids = append(ids, m.ID)
+	}
+	return ids
+}
 
 func TestPricesEncoding(t *testing.T) {
 	in := map[int32]float64{587: 1234.5, 2873: 10.01, 33329: 0.01, 11567: 72_000_000_000.99, 2: 0}
@@ -78,10 +92,10 @@ func TestFeedMarksForPrices(t *testing.T) {
 	s.PutLive(km(10, 20261124, `{"totalValue":5}`), 102, 1700000000, 103)
 	// The archive marks nothing: its killmails get prices from the value pass.
 	s.PutHistory([]Killmail{km(12, 20261124, `{"hash":"x"}`)})
-	if ids, _ := s.MarkedForPrices(0, 10); !reflect.DeepEqual(ids, []int64{10, 11}) || s.PricesPending() != 2 {
+	if ids := markIDs(t, s, 0); !reflect.DeepEqual(ids, []int64{10, 11}) || s.PricesPending() != 2 {
 		t.Fatalf("marked %v, pending %d", ids, s.PricesPending())
 	}
-	if ids, _ := s.MarkedForPrices(10, 10); !reflect.DeepEqual(ids, []int64{11}) {
+	if ids := markIDs(t, s, 10); !reflect.DeepEqual(ids, []int64{11}) {
 		t.Fatalf("after 10: %v", ids)
 	}
 	res, err := s.PutPrices([]Priced{{ID: 10, Prices: map[int32]float64{587: 1}}, {ID: 11}}, nil)
@@ -94,7 +108,7 @@ func TestFeedMarksForPrices(t *testing.T) {
 	// A killmail with prices sent again is not marked again.
 	s.PutLive(km(10, 20261124, `{"totalValue":7}`), 103, 1700000000, 104)
 	s.PutLive(km(13, 20261124, `{"totalValue":7}`), 104, 1700000000, 105)
-	if ids, _ := s.MarkedForPrices(0, 10); !reflect.DeepEqual(ids, []int64{13}) {
+	if ids := markIDs(t, s, 0); !reflect.DeepEqual(ids, []int64{13}) {
 		t.Fatalf("marked %v", ids)
 	}
 	// The zkb of a live killmail is not touched by its prices.
@@ -174,5 +188,41 @@ func TestPricesState(t *testing.T) {
 	}
 	if ok, _ := s.HasPrices(42); !ok {
 		t.Fatal("prices lost")
+	}
+}
+
+// TestPriceRetryMarks: a failed killmail's mark keeps its attempts and next
+// try; the value pass writes the record of one whose prices failed, and
+// marks it.
+func TestPriceRetryMarks(t *testing.T) {
+	dir := t.TempDir()
+	s := open(t, dir)
+	s.PutHistory([]Killmail{km(1, 20200101, `{"hash":"a"}`)})
+	s.PutLive(km(2, 20200101, `{"totalValue":5}`), 1, 1, 2)
+	next := time.Unix(1800000000, 0)
+	res, err := s.PutComputed([]Computed{{ID: 1, Record: []byte(`{"killmail_id":1,"zkb":{"hash":"a","totalValue":3,"computed":true}}`),
+		PricesRetry: PriceRetry{Attempts: 1, Next: next}}}, nil)
+	if err != nil || res != (PricesResult{}) {
+		t.Fatalf("%+v %v", res, err)
+	}
+	if rec, _ := get(t, s, 1); rec != `{"killmail_id":1,"zkb":{"hash":"a","totalValue":3,"computed":true}}` {
+		t.Fatalf("record not written: %s", rec)
+	}
+	s.PutPrices([]Priced{{ID: 2, Retry: PriceRetry{Attempts: 3, Next: next}}}, nil)
+	s.Close()
+	s = open(t, dir)
+	defer s.Close()
+	marks, _ := s.MarkedForPrices(0, 10)
+	want := []Mark{{1, PriceRetry{1, next}}, {2, PriceRetry{3, next}}}
+	if !reflect.DeepEqual(marks, want) || s.PricesPending() != 2 {
+		t.Fatalf("marks %+v, pending %d", marks, s.PricesPending())
+	}
+	// Given up: the mark goes.
+	s.PutPrices([]Priced{{ID: 2}}, nil)
+	// A retry mark for a killmail priced meanwhile is not written.
+	s.PutPrices([]Priced{{ID: 1, Prices: map[int32]float64{1: 1}}}, nil)
+	s.PutPrices([]Priced{{ID: 1, Retry: PriceRetry{Attempts: 2, Next: next}}}, nil)
+	if ids := markIDs(t, s, 0); len(ids) != 0 || s.PricesPending() != 0 {
+		t.Fatalf("marks %v, pending %d", ids, s.PricesPending())
 	}
 }

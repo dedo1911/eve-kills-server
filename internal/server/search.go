@@ -162,9 +162,12 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	// The headers go before the body, so read the page first.
 	var rows [][]byte
+	all := true
 	res, err := s.store.Search(q, limit, s.searchExamine, func(ref store.Ref, rec []byte) error {
 		if prices {
-			rec = s.withPrices(true, ref.ID, rec)
+			var ok bool
+			rec, ok = s.pricedRecord(true, ref.ID, rec)
+			all = all && ok
 		}
 		rows = append(rows, append([]byte(nil), rec...))
 		return nil
@@ -179,7 +182,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	h.Set("X-More", strconv.FormatBool(res.More))
 	h.Set("X-Complete", strconv.FormatBool(s.searchComplete()))
-	h.Set("Cache-Control", "public, max-age=60")
+	h.Set("Cache-Control", cacheControl("public, max-age=60", all))
 	out := s.compressed(w, r, "application/x-ndjson")
 	defer out.Close()
 	for _, rec := range rows {

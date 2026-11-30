@@ -191,9 +191,13 @@ The seven `/v1/characters/` routes also answer under `/v1/corporations/` and
   included, at the kill's time, by zKillboard's rule, rounded to the cent.
   A client shows the value of each line (price times quantity) without
   asking zKillboard's `/api/prices/` per type. A killmail not priced yet
-  comes without the field; a live killmail is priced seconds after it
-  arrives, so a client that reads the feed as it comes asks again for the
-  prices. Each record costs one more read of the database, nothing is
+  comes without the field. A live killmail is priced seconds after it
+  arrives, so a reader at the head of `/v1/feed` (or of the SSE stream)
+  normally gets it without prices and asks again for them a few seconds
+  later, with `/v1/killmails/{id}` or the batch. An answer to
+  `prices=true` where a killmail had none yet carries `Cache-Control:
+  public, max-age=10` instead of the usual 60 or 300 seconds, so a cache
+  does not keep it. Each record costs one more read of the database, nothing is
   computed at request time. Without the flag the answers are unchanged,
   byte for byte. The borrowed shapes (`/api/killID/`, `/ephemeral/`,
   `/stats/alltime`, port 4004) never carry it. zKillboard prices a few
@@ -434,13 +438,24 @@ value pass already prices every type of an archived killmail, so the
 prices of every killmail are stored, once: the victim's ship and every
 `item_type_id` in `victim.items`, with the items of containers down to
 three levels, capsuleers-killfeed's set. They are written only when every
-type has a price; a killmail with a type whose history cannot be had now
-gets none and is tried again. A killmail keeps the first prices written
-for it: whoever writes them later only clears its mark.
+type has a price. A killmail keeps the first prices written for it:
+whoever writes them later only clears its mark.
+
+A killmail with a type whose history cannot be had (zKillboard failing
+for that type, an answer that cannot be read) gets no prices and holds up
+nothing else: it is marked with its attempts and tried again after a
+minute, then 4, 16 and 64, and given up after five attempts, about an
+hour and a half: its mark goes, it is logged and counted `failed`. While
+zKillboard holds requests (429, 403) everything waits, as before, and
+that is not counted as an attempt.
 
 - Archived killmails get them from the value pass, in the batch that writes
   their values, from the same Pricer: the values are the sums of those
-  prices (times the quantities, with the exceptions above).
+  prices (times the quantities, with the exceptions above). When only the
+  prices fail (a ship in a frigate bay counts 0.01 in the values, but its
+  line has its type's price), the record and its values are written all
+  the same and the killmail is marked for its prices. A failure of the
+  values holds the value pass for a minute, and nothing else.
 - A killmail from the live feed or its backfill is marked in the batch
   that stores it (`a`), and the value loop prices it about five seconds
   later (to take a fight's killmails together), with the same rule and the
@@ -461,7 +476,8 @@ for it: whoever writes them later only clears its mark.
   in ID order, with its position in `m prices`, from the stored histories
   (fetching one, at `ZKB_RATE`, only when it is too old for the killmail,
   as the value pass does). It leaves archived killmails without values to
-  the value pass. For archived killmails it prices with today's stored
+  the value pass, and marked killmails to their retries; one it cannot
+  price is marked and the walk goes on past it. For archived killmails it prices with today's stored
   histories, which are the ones the values were computed from unless
   zKillboard changed a history since. It runs in the same loop and reads
   only the database for most killmails; on the whole archive expect a few
@@ -546,7 +562,8 @@ v <id:8>            archived killmail waiting for its values, empty value
 m values            value pass version, done flag and walk position
 q <id:8>            prices of the item lines of a killmail: format byte, count, then
                     type ID deltas and prices in cents as uvarints, types ascending
-a <id:8>            live or backfilled killmail waiting for its prices, empty value
+a <id:8>            killmail waiting for its prices: empty for a live or backfilled one,
+                    <attempts:1> <next try:8, Unix seconds> for one whose prices failed
 m prices            prices walk version, done flag and walk position
 t <kind:1> <entity:4>              statistics totals, a merge of zigzag varints
 r <day:4> <kind:1> <entity:4>      one day's kills, losses and ISK, kept 100 days
@@ -742,7 +759,8 @@ On `ADMIN_ADDR`, `/metrics`:
   `evekills_values_walk_target_killmail_id`, `evekills_values_complete`: the value pass
 - `evekills_prices_types`, `evekills_prices_requests_total{code}`, `evekills_prices_blocked`:
   zKillboard's price histories
-- `evekills_killmail_prices_total{source=value|live|walk,result=written|missing|kept}`,
+- `evekills_killmail_prices_total{source=value|live|walk,result=written|missing|failed|kept}`
+  (missing: an attempt failed, tried again; failed: given up; retries count as live),
   `evekills_killmail_prices_pending`, `evekills_killmail_prices_walk_after_killmail_id`,
   `evekills_killmail_prices_walk_target_killmail_id`, `evekills_killmail_prices_complete`:
   the prices of the item lines

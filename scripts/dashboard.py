@@ -250,15 +250,17 @@ stat(16, 4, "Prices pending", "Live killmails waiting for the prices of their it
      "replica. A few at most while zKillboard answers; it grows while the price API is held.",
      f"max({m('evekills_killmail_prices_pending')})", "short", 0,
      [{"color": OK, "value": None}, {"color": WARN, "value": 100}, {"color": BAD, "value": 1000}])
-stat(20, 4, "Prices missing", "Killmails left without prices in the time range because a type's price "
-     "history could not be had; each is tried again.",
-     f"sum(increase({m('evekills_killmail_prices_total', 'result=\"missing\"')}[$__range])) or vector(0)",
+stat(20, 4, "Prices given up", "Killmails given up in the time range, after five failed attempts at a "
+     "type's price history over about an hour and a half, or unreadable. Failed attempts that are tried "
+     "again count as missing on the graph below.",
+     f"sum(increase({m('evekills_killmail_prices_total', 'result=\"failed\"')}[$__range])) or vector(0)",
      "short", 0, [{"color": OK, "value": None}, {"color": WARN, "value": 1}], graph="none")
 y[0] += 4
 ts(0, 12, "Item prices written", "Killmails whose item line prices were stored per second, by source: value "
    "(with an archived killmail's values), live (from the live feed or its backfill) and walk (stored before "
-   "the prices existed); kept is a killmail that had them already.",
-   [target(f"sum by (source, result) ({rate('evekills_killmail_prices_total', 'result!=\"missing\"')})",
+   "the prices existed); kept is a killmail that had them already, missing a failed attempt tried again, "
+   "failed a killmail given up.",
+   [target(f"sum by (source, result) ({rate('evekills_killmail_prices_total')})",
            "{{source}} {{result}}")], "short", stack=True)
 ts(12, 12, "Prices pending by replica", "Live killmails waiting for their prices, per replica.",
    [target(f"sum by (pod) ({m('evekills_killmail_prices_pending')})", "{{pod}}")], "short",

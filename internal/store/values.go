@@ -160,11 +160,13 @@ func (s *Store) PendingValues(limit int) ([]int64, error) {
 
 // Computed is a killmail rewritten with values, and the prices of its
 // lines the values were summed from. A nil Record only clears its pending
-// mark.
+// mark. When its prices failed, Prices is nil and PricesRetry says when to
+// try them again: the record is written all the same.
 type Computed struct {
-	ID     int64
-	Record []byte
-	Prices map[int32]float64
+	ID          int64
+	Record      []byte
+	Prices      map[int32]float64
+	PricesRetry PriceRetry
 }
 
 // PutComputed stores rewritten archived killmails and clears their pending
@@ -207,6 +209,12 @@ func (s *Store) PutComputed(items []Computed, st *ValuesState) (PricesResult, er
 						return PricesResult{}, err
 					}
 					cleared += n
+				} else if c.PricesRetry.Attempts > 0 || !c.PricesRetry.Next.IsZero() {
+					n, err := s.setMark(b, c.ID, c.PricesRetry)
+					if err != nil {
+						return PricesResult{}, err
+					}
+					cleared -= n
 				}
 			}
 		}

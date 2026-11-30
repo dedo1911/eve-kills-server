@@ -21,6 +21,8 @@ import (
 //   - a killmail from the live feed or its backfill is marked when stored,
 //     and priceMarked prices it a few seconds later (Debounce), without
 //     touching its zkb, which stays zKillboard's;
+//   - a killmail whose prices fail, from any of these, is marked with its
+//     attempts and priceMarked tries it again later, until it gives up;
 //   - the killmails stored before the prices existed are priced by
 //     walkPrices, in ID order, from the position in m prices. It leaves
 //     archived killmails without values to the value pass.
@@ -47,34 +49,48 @@ func (v *Valuer) priceRecord(p *zkbvalue.Pricer, rec []byte) (map[int32]float64,
 	return p.Prices(&k)
 }
 
-// priceMarked prices the killmails the live feed and its backfill marked.
-// A killmail whose history cannot be had now keeps its mark and the others
-// go on, except while zKillboard holds requests, which ends the round. It
-// returns how many marks it cleared, and the first failure.
+// priceMarked prices the killmails marked for it: from the live feed and
+// its backfill, and those whose prices failed before, once their next try
+// is due. A killmail whose prices fail is tried again later, each wait
+// four times the last, and given up after PriceAttempts: its mark goes,
+// it is counted failed and logged, and the others go on meanwhile. Only a
+// hold of zKillboard (429, 403) ends the round, without counting an
+// attempt, and comes back as the error, with a store failure. It returns
+// how many killmails it priced or let go, and sets nextRetry.
 func (v *Valuer) priceMarked(ctx context.Context) (int, error) {
 	var after int64
 	handled := 0
-	var firstErr error
+	v.nextRetry = time.Time{}
 	for ctx.Err() == nil {
-		ids, err := v.Store.MarkedForPrices(after, v.Batch)
+		marks, err := v.Store.MarkedForPrices(after, v.Batch)
 		if err != nil {
 			return handled, storeError{err}
 		}
-		if len(ids) == 0 {
+		if len(marks) == 0 {
 			break
 		}
 		var out []store.Priced
-		kept, blocked := 0, false
-		for _, id := range ids {
+		kept, done := 0, 0
+		var blocked error
+		now := time.Now()
+		for _, mk := range marks {
 			if ctx.Err() != nil {
 				break
 			}
+			id := mk.ID
 			after = id
+			if mk.Retry.Next.After(now) {
+				if v.nextRetry.IsZero() || mk.Retry.Next.Before(v.nextRetry) {
+					v.nextRetry = mk.Retry.Next
+				}
+				continue
+			}
 			if ok, err := v.Store.HasPrices(id); err != nil {
 				return handled, storeError{err}
 			} else if ok {
 				out = append(out, store.Priced{ID: id})
 				kept++
+				done++
 				continue
 			}
 			rec, _, ok, err := v.Store.Get(id)
@@ -83,28 +99,44 @@ func (v *Valuer) priceMarked(ctx context.Context) (int, error) {
 			}
 			if !ok {
 				out = append(out, store.Priced{ID: id})
+				done++
 				continue
 			}
 			prices, err := v.priceRecord(v.livePricer, rec)
 			var bad errUnreadable
 			switch {
-			case errors.As(err, &bad):
-				v.Log.Warn("prices: unreadable killmail", "killmail_id", id, "err", err)
-				out = append(out, store.Priced{ID: id})
-				continue
-			case err != nil:
-				if serr := failedStore(err); serr != nil {
-					return handled, err
-				}
-				v.Metrics.linePrices.WithLabelValues("live", "missing").Inc()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("killmail %d: %w", id, err)
-				}
-				blocked = errors.Is(err, zkbprices.ErrBlocked)
-			default:
+			case err == nil:
 				out = append(out, store.Priced{ID: id, Prices: prices})
+				done++
+			case failedStore(err) != nil:
+				return handled, err
+			case errors.Is(err, zkbprices.ErrBlocked):
+				blocked = fmt.Errorf("killmail %d: %w", id, err)
+			case ctx.Err() != nil:
+			case errors.As(err, &bad):
+				v.Log.Warn("prices: unreadable killmail, given up", "killmail_id", id, "err", err)
+				v.Metrics.linePrices.WithLabelValues("live", "failed").Inc()
+				out = append(out, store.Priced{ID: id})
+				done++
+			default:
+				attempts := mk.Retry.Attempts + 1
+				if attempts >= v.PriceAttempts {
+					v.Log.Warn("prices: given up", "killmail_id", id, "err", err, "attempts", attempts)
+					v.Metrics.linePrices.WithLabelValues("live", "failed").Inc()
+					out = append(out, store.Priced{ID: id})
+					done++
+					continue
+				}
+				r := v.retry(attempts)
+				v.Log.Warn("prices: failed, trying again later", "killmail_id", id, "err", err, "attempts", attempts,
+					"retry_at", r.Next.UTC().Format(time.RFC3339))
+				v.Metrics.linePrices.WithLabelValues("live", "missing").Inc()
+				out = append(out, store.Priced{ID: id, Retry: r})
+				if v.nextRetry.IsZero() || r.Next.Before(v.nextRetry) {
+					v.nextRetry = r.Next
+				}
 			}
-			if blocked {
+			if blocked != nil {
 				break
 			}
 		}
@@ -114,19 +146,24 @@ func (v *Valuer) priceMarked(ctx context.Context) (int, error) {
 				return handled, storeError{err}
 			}
 			v.Metrics.addPrices("live", res.Written, res.Kept+kept)
-			handled += len(out)
 		}
-		if blocked || len(ids) < v.Batch {
+		handled += done
+		if blocked != nil {
+			return handled, blocked
+		}
+		if len(marks) < v.Batch {
 			break
 		}
 	}
-	return handled, firstErr
+	return handled, nil
 }
 
 // walkPrices prices the next records of the walk and stores them with the
 // new position. It reads WalkBatch records, closes the iterator, then
-// computes for at most WalkSlice. The position never moves past a
-// killmail whose prices could not be had: the next step starts there.
+// computes for at most WalkSlice. A killmail whose prices fail is marked
+// to be tried again like a live one (priceMarked) and the walk goes on
+// past it; only a hold of zKillboard stops it there, to start again from
+// it.
 func (v *Valuer) walkPrices(ctx context.Context, st store.PricesState) (done bool, err error) {
 	type item struct {
 		id  int64
@@ -151,32 +188,44 @@ func (v *Valuer) walkPrices(ctx context.Context, st store.PricesState) (done boo
 	after := st.After
 	start := time.Now()
 	kept := 0
-	var priceErr error
+	var stop error
 	for _, it := range batch {
 		if ctx.Err() != nil || time.Since(start) > v.WalkSlice {
 			break
 		}
 		if it.rec != nil {
+			marked, err := v.Store.Marked(it.id)
+			if err != nil {
+				return false, storeError{err}
+			}
 			if ok, err := v.Store.HasPrices(it.id); err != nil {
 				return false, storeError{err}
 			} else if ok {
 				kept++
-			} else {
+			} else if !marked {
+				// A marked killmail is priceMarked's, with its attempts.
 				prices, err := v.priceRecord(v.walkPricer, it.rec)
 				var bad errUnreadable
 				switch {
-				case errors.As(err, &bad):
-					v.Log.Warn("prices: unreadable killmail", "killmail_id", it.id, "err", err)
-				case err != nil:
-					if serr := failedStore(err); serr != nil {
-						return false, err
-					}
-					v.Metrics.linePrices.WithLabelValues("walk", "missing").Inc()
-					priceErr = fmt.Errorf("killmail %d: %w", it.id, err)
-				default:
+				case err == nil:
 					out = append(out, store.Priced{ID: it.id, Prices: prices})
+				case failedStore(err) != nil:
+					return false, err
+				case errors.Is(err, zkbprices.ErrBlocked):
+					stop = fmt.Errorf("killmail %d: %w", it.id, err)
+				case ctx.Err() != nil:
+					stop = ctx.Err()
+				case errors.As(err, &bad):
+					v.Log.Warn("prices: unreadable killmail, given up", "killmail_id", it.id, "err", err)
+					v.Metrics.linePrices.WithLabelValues("walk", "failed").Inc()
+				default:
+					r := v.retry(1)
+					v.Log.Warn("prices: failed, trying again later", "killmail_id", it.id, "err", err, "attempts", 1,
+						"retry_at", r.Next.UTC().Format(time.RFC3339))
+					v.Metrics.linePrices.WithLabelValues("walk", "missing").Inc()
+					out = append(out, store.Priced{ID: it.id, Retry: r})
 				}
-				if priceErr != nil {
+				if stop != nil {
 					break
 				}
 			}
@@ -190,7 +239,10 @@ func (v *Valuer) walkPrices(ctx context.Context, st store.PricesState) (done boo
 	}
 	v.Metrics.addPrices("walk", res.Written, res.Kept+kept)
 	v.Metrics.linePricesAfter.Set(float64(after))
-	return done, priceErr
+	if errors.Is(stop, context.Canceled) || errors.Is(stop, context.DeadlineExceeded) {
+		stop = nil
+	}
+	return done, stop
 }
 
 // computed reports whether a record's zkb has computed values: the value

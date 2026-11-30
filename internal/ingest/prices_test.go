@@ -234,22 +234,22 @@ func TestValuerPrices(t *testing.T) {
 }
 
 // TestLivePricesMissing: a killmail with a type whose history cannot be
-// had gets no prices at all and keeps its mark; the others go on, and it
-// is priced once the history comes.
+// had gets no prices at all and is tried again later, while the others go
+// on; it is priced once the history comes.
 func TestLivePricesMissing(t *testing.T) {
 	s := newStore(t, t.TempDir())
 	defer s.Close()
 	zkb := newFakePrices(t)
 	zkb.fail.Store(3829)
 	s.PutLive(priced(t, 20, "2020-06-01T12:00:00Z", `{"hash":"c","totalValue":7}`), 1, 1, 2)
-	only := store.Killmail{ID: 21, Day: 20200601, Record: []byte(`{"killmail_id":21,"killmail_time":"2020-06-01T13:00:00Z","victim":{"ship_type_id":587},"zkb":{"totalValue":1}}`)}
-	s.PutLive(only, 2, 1, 3)
+	s.PutLive(only(21, 587), 2, 1, 3)
 	reg := prometheus.NewRegistry()
 	m := NewMetrics(reg)
 	ctx := context.Background()
 	v := testValuer(ctx, s, zkb, m)
+	v.RetryBase = time.Hour
 	n, err := v.priceMarked(ctx)
-	if err == nil || n != 1 {
+	if err != nil || n != 1 {
 		t.Fatalf("handled %d, err %v", n, err)
 	}
 	if p := linePrices(t, s, 20); p != "" {
@@ -258,13 +258,19 @@ func TestLivePricesMissing(t *testing.T) {
 	if p := linePrices(t, s, 21); p != `{"587":587}` {
 		t.Fatalf("21 held up behind 20: %q", p)
 	}
-	if ids, _ := s.MarkedForPrices(0, 10); len(ids) != 1 || ids[0] != 20 || s.PricesPending() != 1 {
-		t.Fatalf("marks %v, pending %d", ids, s.PricesPending())
+	marks, _ := s.MarkedForPrices(0, 10)
+	if len(marks) != 1 || marks[0].ID != 20 || marks[0].Retry.Attempts != 1 || time.Until(marks[0].Retry.Next) < 59*time.Minute {
+		t.Fatalf("marks %+v", marks)
 	}
 	if c := counts(t, reg); c["live/missing"] != 1 || c["live/written"] != 1 {
 		t.Fatalf("counts %v", c)
 	}
+	// Not due yet: left alone, and the loop knows when to come back.
 	zkb.fail.Store(0)
+	if n, err := v.priceMarked(ctx); err != nil || n != 0 || !v.nextRetry.Equal(marks[0].Retry.Next) {
+		t.Fatalf("before its time: %d %v %v", n, err, v.nextRetry)
+	}
+	s.PutPrices([]store.Priced{{ID: 20, Retry: store.PriceRetry{Attempts: 1, Next: time.Now().Add(-time.Second)}}}, nil)
 	if n, err := v.priceMarked(ctx); err != nil || n != 1 {
 		t.Fatalf("again: %d %v", n, err)
 	}
@@ -273,8 +279,79 @@ func TestLivePricesMissing(t *testing.T) {
 	}
 }
 
-// TestPricesWalkResumes: the walk keeps its position, never moves past a
-// killmail it could not price, and its done flag survives a restart.
+// only is a killmail of 2020 with a ship and nothing else.
+func only(id int64, ship int32) store.Killmail {
+	return store.Killmail{ID: id, Day: 20200601, Record: []byte(fmt.Sprintf(
+		`{"killmail_id":%d,"killmail_time":"2020-06-01T13:00:00Z","victim":{"ship_type_id":%d},"zkb":{"totalValue":1}}`, id, ship))}
+}
+
+// TestPoisonKillmail: a type that always fails holds up nothing. The value
+// pass writes the record and its values without prices, the walk goes on
+// past it, the others are priced, and the failing killmails are tried a
+// few times and given up.
+func TestPoisonKillmail(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	zkb := newFakePrices(t)
+	zkb.fail.Store(3829)
+	// 1 and 2 were stored before the prices existed; 2 cannot be priced.
+	s.PutLive(only(1, 587), 1, 1, 2)
+	s.PutLive(only(2, 3829), 2, 1, 3)
+	// 3 is marked by the live feed and cannot be priced.
+	s.PutPrices([]store.Priced{{ID: 1}, {ID: 2}}, nil)
+	s.PutLive(only(3, 3829), 3, 1, 4)
+	// 4 is archived and waits for its values. Values count the ship in its
+	// frigate bay (flag 179) at 0.01 without its price; its line price is
+	// the type's, which cannot be had.
+	s.PutHistory([]store.Killmail{{ID: 4, Day: 20200601, Record: []byte(
+		`{"killmail_id":4,"killmail_time":"2020-06-01T13:00:00Z","victim":{"items":[{"flag":179,"item_type_id":3829,"quantity_dropped":1,"singleton":0}],"ship_type_id":587},"zkb":{"hash":"x"}}`)}})
+	if _, err := s.PutComputed(nil, &store.ValuesState{Done: true, After: 3}); err != nil {
+		t.Fatal(err)
+	}
+	reg := prometheus.NewRegistry()
+	ctx := context.Background()
+	v := testValuer(ctx, s, zkb, NewMetrics(reg))
+	v.RetryBase, v.PriceAttempts = time.Millisecond, 3
+	if _, err := v.step(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := getRec(t, s, 4); !strings.Contains(got, `"totalValue":587.01`) || linePrices(t, s, 4) != "" {
+		t.Fatalf("value pass: %s %q", got, linePrices(t, s, 4))
+	}
+	if st, _ := s.PricesState(); st.After != 4 || linePrices(t, s, 1) != `{"587":587}` {
+		t.Fatalf("walk stopped: %+v %q", st, linePrices(t, s, 1))
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for s.PricesPending() > 0 {
+		if time.Now().After(deadline) {
+			marks, _ := s.MarkedForPrices(0, 10)
+			t.Fatalf("never given up: %+v", marks)
+		}
+		time.Sleep(5 * time.Millisecond)
+		if _, err := v.step(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, id := range []int64{2, 3, 4} {
+		if p := linePrices(t, s, id); p != "" {
+			t.Errorf("prices of %d: %s", id, p)
+		}
+	}
+	// 2: the walk's attempt, then two retries. 3: three attempts. 4: the
+	// value pass's attempt, then two retries.
+	c := counts(t, reg)
+	want := map[string]float64{"walk/written": 1, "walk/missing": 1, "value/missing": 1, "value/written": 0,
+		"live/missing": 4, "live/failed": 3, "live/written": 0}
+	for k, n := range want {
+		if c[k] != n {
+			t.Errorf("%s: %v, want %v (all: %v)", k, c[k], n, c)
+		}
+	}
+}
+
+// TestPricesWalkResumes: the walk keeps its position, moves past a
+// killmail it could not price (left to be tried again), and its done flag
+// survives a restart.
 func TestPricesWalkResumes(t *testing.T) {
 	dir := t.TempDir()
 	s := newStore(t, dir)
@@ -287,22 +364,15 @@ func TestPricesWalkResumes(t *testing.T) {
 	ctx := context.Background()
 	v := testValuer(ctx, s, zkb, NewMetrics(nil))
 	v.WalkBatch = 2
-	// A history that cannot be had stops the walk before that killmail.
 	zkb.fail.Store(3829)
 	st, _ := s.PricesState()
-	if _, err := v.walkPrices(ctx, st); err == nil {
-		t.Fatal("no error")
-	}
-	if st2, _ := s.PricesState(); st2 != st || linePrices(t, s, 1) != "" {
-		t.Fatalf("moved past a failure: %+v", st2)
-	}
-	zkb.fail.Store(0)
 	if done, err := v.walkPrices(ctx, st); done || err != nil {
 		t.Fatalf("first step: %v %v", done, err)
 	}
-	if st, _ = s.PricesState(); st != (store.PricesState{After: 2}) {
-		t.Fatalf("after one step: %+v", st)
+	if st, _ = s.PricesState(); st != (store.PricesState{After: 2}) || s.PricesPending() != 2 {
+		t.Fatalf("after one step: %+v, pending %d", st, s.PricesPending())
 	}
+	zkb.fail.Store(0)
 	s.Close()
 
 	s = newStore(t, dir)
@@ -321,6 +391,17 @@ func TestPricesWalkResumes(t *testing.T) {
 			t.Fatal("walk does not end")
 		}
 	}
+	if p := linePrices(t, s, 1); p != "" {
+		t.Fatalf("1 priced by the walk again: %s", p)
+	}
+	// 1 and 2 come back as retries.
+	s.PutPrices([]store.Priced{
+		{ID: 1, Retry: store.PriceRetry{Attempts: 1, Next: time.Now().Add(-time.Second)}},
+		{ID: 2, Retry: store.PriceRetry{Attempts: 1, Next: time.Now().Add(-time.Second)}},
+	}, nil)
+	if n, err := v.priceMarked(ctx); err != nil || n != 2 {
+		t.Fatalf("retries: %d %v", n, err)
+	}
 	s.Close()
 	s = newStore(t, dir)
 	defer s.Close()
@@ -332,42 +413,7 @@ func TestPricesWalkResumes(t *testing.T) {
 			t.Errorf("prices of %d: %s", id, p)
 		}
 	}
-}
-
-// TestStepGoesOnPastAFailedLiveKillmail: a live killmail that cannot be
-// priced does not hold up the value pass and the walk; its failure comes
-// back at the end of the turn.
-func TestStepGoesOnPastAFailedLiveKillmail(t *testing.T) {
-	s := newStore(t, t.TempDir())
-	defer s.Close()
-	zkb := newFakePrices(t)
-	only := func(id int64, ship int32) store.Killmail {
-		return store.Killmail{ID: id, Day: 20200601, Record: []byte(fmt.Sprintf(
-			`{"killmail_id":%d,"killmail_time":"2020-06-01T13:00:00Z","victim":{"ship_type_id":%d},"zkb":{"totalValue":1}}`, id, ship))}
-	}
-	// 1 was stored before the prices existed; 2 is marked and fails.
-	s.PutLive(only(1, 587), 1, 1, 2)
-	s.PutPrices([]store.Priced{{ID: 1}}, nil)
-	s.PutLive(only(2, 3829), 2, 1, 3)
-	// 3 is archived and waits for its values.
-	s.PutHistory([]store.Killmail{only(3, 587)})
-	if _, err := s.PutComputed(nil, &store.ValuesState{Done: true, After: 2}); err != nil {
-		t.Fatal(err)
-	}
-	zkb.fail.Store(3829)
-	ctx := context.Background()
-	v := testValuer(ctx, s, zkb, NewMetrics(nil))
-	if _, err := v.step(ctx); err == nil {
-		t.Fatal("no error")
-	}
-	if got, _ := getRec(t, s, 3); !strings.Contains(got, `"computed":true`) || linePrices(t, s, 3) != `{"587":587}` {
-		t.Fatalf("value pass held up: %s %q", got, linePrices(t, s, 3))
-	}
-	// The walk prices 1 and stops before 2, which it cannot price either.
-	if st, _ := s.PricesState(); st.After != 1 || linePrices(t, s, 1) != `{"587":587}` {
-		t.Fatalf("walk: %+v %q", st, linePrices(t, s, 1))
-	}
-	if s.PricesPending() != 1 {
+	if s.PricesPending() != 0 {
 		t.Fatalf("pending %d", s.PricesPending())
 	}
 }
