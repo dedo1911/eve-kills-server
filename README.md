@@ -45,6 +45,14 @@ archived killmails"), marked `"computed": true`:
 `labels`, `locationID` and `attackerCount` stay zKillboard's alone. A handful of archived killmails (16 of 12,441 on
 2026-11-19) have no entry in the hash index and get no `hash`.
 
+With `?prices=true` the native routes add the price of every item line as
+the last field of `zkb`, once it is computed (see "Prices of the item
+lines"):
+
+```json
+"zkb":{"hash":"e32eb2e5...",...,"computed":true,"prices":{"587":312500.25,"2873":1180000,"12608":98.5}}
+```
+
 ## API
 
 ```
@@ -174,6 +182,24 @@ The seven `/v1/characters/` routes also answer under `/v1/corporations/` and
   the stats backfill are done. The numbers come from zKillboard's whole
   archive, so they are higher than eve-kill's: for one character checked,
   58,363 kills against eve-kill's 55,669.
+- **Prices.** `prices=true` in the query string (POST included) of
+  `/v1/killmails/{id}`, the batch, `/v1/killmails`, the search,
+  `/v1/days/{day}`, `/v1/feed` and the `/killmails` lists of characters,
+  corporations and alliances adds `"prices": {"<typeID>": isk, ...}` to the
+  `zkb` of every killmail that has them: the price of one unit of the
+  victim's ship and of every item type, the items inside containers
+  included, at the kill's time, by zKillboard's rule, rounded to the cent.
+  A client shows the value of each line (price times quantity) without
+  asking zKillboard's `/api/prices/` per type. A killmail not priced yet
+  comes without the field; a live killmail is priced seconds after it
+  arrives, so a client that reads the feed as it comes asks again for the
+  prices. Each record costs one more read of the database, nothing is
+  computed at request time. Without the flag the answers are unchanged,
+  byte for byte. The borrowed shapes (`/api/killID/`, `/ephemeral/`,
+  `/stats/alltime`, port 4004) never carry it. zKillboard prices a few
+  lines apart from their type, which a client applies itself: blueprint
+  copies (`singleton` 2), ships in a frigate bay (flag 179) and the golden
+  pod implant (33329 in flag 89) count 0.01 each.
 - **Health.** `/healthz` answers `ok` on this port too, for checks through
   the Service or the public route; the kubelet asks `ADMIN_ADDR`.
 
@@ -400,6 +426,51 @@ marked pending by the history import and computed two days after their
 kill, once their prices are in zKillboard's history. A new `valuesVersion`
 in the code starts the walk over.
 
+**Prices of the item lines** ([internal/ingest/prices.go](internal/ingest/prices.go),
+[internal/store/prices.go](internal/store/prices.go)). zKillboard's `zkb`
+carries only totals; clients such as capsuleers-killfeed priced each line
+by asking zKillboard's `/api/prices/{typeID}/` per type on arrival. The
+value pass already prices every type of an archived killmail, so the
+prices of every killmail are stored, once: the victim's ship and every
+`item_type_id` in `victim.items`, with the items of containers down to
+three levels, capsuleers-killfeed's set. They are written only when every
+type has a price; a killmail with a type whose history cannot be had now
+gets none and is tried again. A killmail keeps the first prices written
+for it: whoever writes them later only clears its mark.
+
+- Archived killmails get them from the value pass, in the batch that writes
+  their values, from the same Pricer: the values are the sums of those
+  prices (times the quantities, with the exceptions above).
+- A killmail from the live feed or its backfill is marked in the batch
+  that stores it (`a`), and the value loop prices it about five seconds
+  later (to take a fight's killmails together), with the same rule and the
+  same history cutoff as an archived killmail of that time: the days
+  before the kill's price day, which is what zKillboard had when it valued
+  it, `currentPrice` for a type with a market history. Its `zkb` stays
+  zKillboard's; the prices are stored beside it and are not zKillboard's
+  own, so they do not always sum to its totals (within a few tenths of a
+  percent on samples, as in the table above). A type whose stored history
+  was fetched more than 12 hours ago is fetched again first, at
+  `ZKB_RATE`: a killmail with several such types waits a few seconds more,
+  and all of them wait while zKillboard holds requests. Live killmails go
+  first at every turn of the loop, ahead of the value pass and the walk,
+  which yield after five seconds of work; while the value pass runs its
+  first walk on an empty volume, a batch of it can hold them longer.
+- The killmails stored before the prices existed (the whole archive and
+  the live feed since 2026-11-25 on the first deploy) are priced by a walk
+  in ID order, with its position in `m prices`, from the stored histories
+  (fetching one, at `ZKB_RATE`, only when it is too old for the killmail,
+  as the value pass does). It leaves archived killmails without values to
+  the value pass. For archived killmails it prices with today's stored
+  histories, which are the ones the values were computed from unless
+  zKillboard changed a history since. It runs in the same loop and reads
+  only the database for most killmails; on the whole archive expect a few
+  hours, like the CPU part of the value pass (an estimate, not measured).
+  `evekills_killmail_prices_complete` turns 1 when it is done.
+
+Prices need the value loop: with `VALUES` off nothing is priced, and live
+killmails keep their marks until it is on again.
+
 **Statistics** ([internal/stats](internal/stats),
 [internal/store/stats.go](internal/store/stats.go)). Every number of
 `/stats/alltime` is a sum, so every killmail stored adds to them with Pebble
@@ -473,6 +544,10 @@ m search-index      search index layout version, done flag and backfill position
 p <type:4>          zKillboard's price history of a type: fetch time, current price, days, prices
 v <id:8>            archived killmail waiting for its values, empty value
 m values            value pass version, done flag and walk position
+q <id:8>            prices of the item lines of a killmail: format byte, count, then
+                    type ID deltas and prices in cents as uvarints, types ascending
+a <id:8>            live or backfilled killmail waiting for its prices, empty value
+m prices            prices walk version, done flag and walk position
 t <kind:1> <entity:4>              statistics totals, a merge of zigzag varints
 r <day:4> <kind:1> <entity:4>      one day's kills, losses and ISK, kept 100 days
 u <kind:1> <entity:4> <ship:4>     kills and losses by ship type
@@ -518,6 +593,7 @@ in November 2026:
 | participant index | at most about 6 GB |
 | search index | about 4 to 6 GB, estimated |
 | statistics | at most about 4 GB |
+| prices of the item lines | about 7 to 9 GB, estimated |
 
 The index was measured on two days (10 June 2025 and 18 November 2026,
 28,000 killmails): 4 to 6 characters a killmail, 50 bytes a killmail for
@@ -539,6 +615,12 @@ killmails): 3.7 bytes a killmail for the totals, 11.7 for the ships and
 corporations and alliances add 8.4 bytes a killmail on seven days, where
 the ships take 18.1. About 40 bytes a killmail over the whole archive is
 the upper bound above.
+
+The prices are not measured yet. A killmail of 2026-06-10 (15,089
+killmails) has 11.2 distinct types on average, which makes a value of
+about 80 to 90 bytes, mostly the prices in cents; the same type comes back
+at the same price all day, so compression should take some of it off.
+About 7 to 9 GB over the archive is the estimate without it.
 
 The same killmails measured in other shapes, for comparison:
 
@@ -603,7 +685,7 @@ Every setting is a flag or an environment variable; the flag wins.
 | `HISTORY` | `true` | import the daily archives |
 | `HISTORY_INTERVAL` | `1h` | time between two reads of `totals.json` once nothing is left |
 | `HISTORY_PAUSE` | `1s` | wait between two days of an import |
-| `VALUES` | `true` | compute zKillboard's values for archived killmails (needs `SDE_URL`) |
+| `VALUES` | `true` | compute zKillboard's values for archived killmails, and the prices of the item lines of every killmail (needs `SDE_URL`) |
 | `VALUES_FULL_HISTORY_BEFORE` | `2023-06-21` | killmails before this day are priced with the whole history |
 | `ZKB_URL` | `https://zkillboard.com` | for `/api/prices/{typeID}/` |
 | `ZKB_RATE` | `1` | requests a second to zKillboard's price API (at most 5) |
@@ -660,6 +742,10 @@ On `ADMIN_ADDR`, `/metrics`:
   `evekills_values_walk_target_killmail_id`, `evekills_values_complete`: the value pass
 - `evekills_prices_types`, `evekills_prices_requests_total{code}`, `evekills_prices_blocked`:
   zKillboard's price histories
+- `evekills_killmail_prices_total{source=value|live|walk,result=written|missing|kept}`,
+  `evekills_killmail_prices_pending`, `evekills_killmail_prices_walk_after_killmail_id`,
+  `evekills_killmail_prices_walk_target_killmail_id`, `evekills_killmail_prices_complete`:
+  the prices of the item lines
 - `evekills_stats_complete`, `evekills_stats_backfill_after_killmail_id`,
   `evekills_stats_backfill_target_killmail_id`, `evekills_stats_backfill_killmails_total`:
   the backfill of the statistics

@@ -92,10 +92,17 @@ func (s *Server) entityKillmails(kind store.Kind) http.HandlerFunc {
 		if !ok {
 			return
 		}
+		prices, ok := pricesFlag(w, r)
+		if !ok {
+			return
+		}
 		// The headers go before the body, so read the page first.
 		var rows [][]byte
 		var last int64
 		err := s.store.ScanIndex(iq, limit, func(ref store.Ref, rec []byte) error {
+			if prices {
+				rec = s.withPrices(true, ref.ID, rec)
+			}
 			rows = append(rows, append([]byte(nil), rec...))
 			last = ref.ID
 			return nil

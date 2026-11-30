@@ -240,7 +240,30 @@ gauge(0, 8, "Statistics by replica", "How far the backfill of the statistics per
       "stored meanwhile are counted as they come.",
       f"({m('evekills_stats_complete')} == 1) or on (pod) clamp_max({m('evekills_stats_backfill_after_killmail_id')}"
       f" / on (pod) {m('evekills_stats_backfill_target_killmail_id')}, 1)")
+gauge(8, 8, "Item prices walk by replica", "How far the walk that prices the item lines of the killmails "
+      "stored before the prices existed has got, by killmail ID, per replica. Later killmails are priced as "
+      "they come: archived ones with their values, live ones seconds after they arrive.",
+      f"({m('evekills_killmail_prices_complete')} == 1) or on (pod) clamp_max("
+      f"{m('evekills_killmail_prices_walk_after_killmail_id')}"
+      f" / on (pod) {m('evekills_killmail_prices_walk_target_killmail_id')}, 1)")
+stat(16, 4, "Prices pending", "Live killmails waiting for the prices of their item lines, most in any "
+     "replica. A few at most while zKillboard answers; it grows while the price API is held.",
+     f"max({m('evekills_killmail_prices_pending')})", "short", 0,
+     [{"color": OK, "value": None}, {"color": WARN, "value": 100}, {"color": BAD, "value": 1000}])
+stat(20, 4, "Prices missing", "Killmails left without prices in the time range because a type's price "
+     "history could not be had; each is tried again.",
+     f"sum(increase({m('evekills_killmail_prices_total', 'result=\"missing\"')}[$__range])) or vector(0)",
+     "short", 0, [{"color": OK, "value": None}, {"color": WARN, "value": 1}], graph="none")
 y[0] += 4
+ts(0, 12, "Item prices written", "Killmails whose item line prices were stored per second, by source: value "
+   "(with an archived killmail's values), live (from the live feed or its backfill) and walk (stored before "
+   "the prices existed); kept is a killmail that had them already.",
+   [target(f"sum by (source, result) ({rate('evekills_killmail_prices_total', 'result!=\"missing\"')})",
+           "{{source}} {{result}}")], "short", stack=True)
+ts(12, 12, "Prices pending by replica", "Live killmails waiting for their prices, per replica.",
+   [target(f"sum by (pod) ({m('evekills_killmail_prices_pending')})", "{{pod}}")], "short",
+   calcs=("lastNotNull", "max"))
+y[0] += 8
 
 # Live feed
 row("Live feed")

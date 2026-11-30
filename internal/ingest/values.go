@@ -26,6 +26,12 @@ import (
 // Prices come from zKillboard's /api/prices/{typeID}/, one request per type
 // at Prices' rate, stored for good: a type is fetched again only for a
 // killmail newer than its stored history covers.
+//
+// The same loop prices the item lines of every killmail (prices.go): with
+// the values of an archived one, as the live feed stores one, and by a walk
+// over those stored before the prices existed. One goroutine does it all,
+// so the histories, their cache and the 12-hour refetch rule are shared
+// without locks; live killmails go first at every turn.
 type Valuer struct {
 	Store  *store.Store
 	Prices *zkbprices.Client
@@ -47,13 +53,26 @@ type Valuer struct {
 	// ones with the history zKillboard had when they came in (see
 	// zkbvalue.Pricer.FullHistory). Measured on samples of each period.
 	FullHistoryBefore time.Time
+	// Debounce is the wait after the live feed stores a killmail before it
+	// is priced, so the killmails of a fight are priced together (5s).
+	Debounce time.Duration
+	// WalkBatch is how many records one step of the prices walk reads
+	// (2000), and WalkSlice how long it may compute (5s), so the live
+	// killmails wait at most that long behind it.
+	WalkBatch int
+	WalkSlice time.Duration
 
-	ctx      context.Context
-	pricer   *zkbvalue.Pricer
-	cache    *seriesCache
-	fresh    time.Time // a history fetched before this is too old for the killmail at hand
-	refetch  map[int32]time.Time
-	lastWarn time.Time
+	ctx    context.Context
+	pricer *zkbvalue.Pricer
+	// livePricer and walkPricer price lines apart from the value pass:
+	// each Pricer's memo is for one cutoff, and the three streams are at
+	// different days.
+	livePricer *zkbvalue.Pricer
+	walkPricer *zkbvalue.Pricer
+	cache      *seriesCache
+	fresh      time.Time // a history fetched before this is too old for the killmail at hand
+	refetch    map[int32]time.Time
+	lastWarn   time.Time
 }
 
 func (v *Valuer) defaults() {
@@ -68,6 +87,15 @@ func (v *Valuer) defaults() {
 	}
 	if v.Settle <= 0 {
 		v.Settle = 48 * time.Hour
+	}
+	if v.Debounce <= 0 {
+		v.Debounce = 5 * time.Second
+	}
+	if v.WalkBatch <= 0 {
+		v.WalkBatch = 2000
+	}
+	if v.WalkSlice <= 0 {
+		v.WalkSlice = 5 * time.Second
 	}
 	if v.Log == nil {
 		v.Log = slog.Default()
@@ -98,6 +126,8 @@ func (v *Valuer) Run(ctx context.Context) error {
 		return nil
 	}
 	v.pricer = &zkbvalue.Pricer{SDE: sde, History: v.history}
+	v.livePricer = &zkbvalue.Pricer{SDE: sde, History: v.history}
+	v.walkPricer = &zkbvalue.Pricer{SDE: sde, History: v.history}
 	if n, err := v.Store.PriceCount(); err == nil {
 		v.Metrics.priceTypes.Set(float64(n))
 	}
@@ -113,29 +143,25 @@ func (v *Valuer) Run(ctx context.Context) error {
 		v.Metrics.valuesTarget.Set(float64(last))
 		v.Log.Info("values: walking the stored killmails", "after", st.After, "last_killmail_id", last, "types", len(sde.Types))
 	}
-	logged := time.Now()
-	for ctx.Err() == nil {
-		st, err := v.Store.ValuesState()
+	pst, err := v.Store.PricesState()
+	if err != nil {
+		return err
+	}
+	v.Metrics.linePricesAfter.Set(float64(pst.After))
+	if pst.Done {
+		v.Metrics.linePricesDone.Set(1)
+	} else {
+		last, err := v.Store.LastID()
 		if err != nil {
 			return err
 		}
-		v.Metrics.valuesAfter.Set(float64(st.After))
-		if st.Done {
-			v.Metrics.valuesDone.Set(1)
-			n, err := v.pending(ctx)
-			if err != nil {
-				if serr := failedStore(err); serr != nil {
-					return serr
-				}
-				v.backoff(ctx, err)
-				continue
-			}
-			if n == 0 {
-				sleep(ctx, v.Idle)
-			}
-			continue
-		}
-		done, err := v.walk(ctx, st)
+		v.Metrics.linePricesTarget.Set(float64(last))
+		v.Log.Info("prices: walking the stored killmails", "after", pst.After, "last_killmail_id", last)
+	}
+	logged := time.Now()
+	for ctx.Err() == nil {
+		changed := v.Store.Changed()
+		busy, err := v.step(ctx)
 		if serr := failedStore(err); serr != nil {
 			return serr
 		}
@@ -143,17 +169,79 @@ func (v *Valuer) Run(ctx context.Context) error {
 			v.backoff(ctx, err)
 			continue
 		}
+		if time.Since(logged) >= time.Minute {
+			logged = time.Now()
+			vst, _ := v.Store.ValuesState()
+			pst, _ := v.Store.PricesState()
+			if !vst.Done || !pst.Done {
+				v.Log.Info("values: walking", "values_after", vst.After, "values_done", vst.Done,
+					"prices_after", pst.After, "prices_done", pst.Done, "prices_pending", v.Store.PricesPending())
+			}
+		}
+		if !busy {
+			// Nothing to do: wait for the live feed, or Idle for the
+			// archived killmails whose day settles.
+			select {
+			case <-ctx.Done():
+			case <-changed:
+				sleep(ctx, v.Debounce)
+			case <-time.After(v.Idle):
+			}
+		}
+	}
+	return nil
+}
+
+// step does one turn of the loop: the live killmails waiting for prices,
+// then a batch of the value pass, then one of the prices walk. busy is
+// false when none of them had anything to do. A live killmail that could
+// not be priced does not hold the rest up, unless zKillboard holds every
+// request; its failure is returned at the end, for the backoff.
+func (v *Valuer) step(ctx context.Context) (busy bool, err error) {
+	n, liveErr := v.priceMarked(ctx)
+	if liveErr != nil && (failedStore(liveErr) != nil || errors.Is(liveErr, zkbprices.ErrBlocked)) {
+		return false, liveErr
+	}
+	busy = n > 0
+	st, err := v.Store.ValuesState()
+	if err != nil {
+		return false, storeError{err}
+	}
+	v.Metrics.valuesAfter.Set(float64(st.After))
+	if st.Done {
+		v.Metrics.valuesDone.Set(1)
+		n, err := v.pending(ctx)
+		if err != nil {
+			return false, err
+		}
+		busy = busy || n > 0
+	} else {
+		done, err := v.walk(ctx, st)
+		if err != nil {
+			return false, err
+		}
 		if done {
 			v.Metrics.valuesDone.Set(1)
 			v.Log.Info("values: walk done")
 		}
-		if time.Since(logged) >= time.Minute {
-			logged = time.Now()
-			st, _ := v.Store.ValuesState()
-			v.Log.Info("values: walking", "after", st.After)
-		}
+		busy = true
 	}
-	return nil
+	pst, err := v.Store.PricesState()
+	if err != nil {
+		return false, storeError{err}
+	}
+	if !pst.Done {
+		done, err := v.walkPrices(ctx, pst)
+		if err != nil {
+			return false, err
+		}
+		if done {
+			v.Metrics.linePricesDone.Set(1)
+			v.Log.Info("prices: walk done")
+		}
+		busy = true
+	}
+	return busy, liveErr
 }
 
 // errBatch stops a scan once a batch is full.
@@ -196,20 +284,23 @@ func (v *Valuer) walk(ctx context.Context, st store.ValuesState) (done bool, err
 			break
 		}
 		if it.rec != nil {
-			newRec, err := v.compute(it.rec, time.Time{})
+			newRec, prices, err := v.compute(it.rec, time.Time{})
 			if err != nil {
+				v.Metrics.linePrices.WithLabelValues("value", "missing").Inc()
 				computeErr = fmt.Errorf("killmail %d: %w", it.id, err)
 				break
 			}
-			out = append(out, store.Computed{ID: it.id, Record: newRec})
+			out = append(out, store.Computed{ID: it.id, Record: newRec, Prices: prices})
 			v.Metrics.valuesKillmails.WithLabelValues("computed").Inc()
 		}
 		after = it.id
 	}
 	next := store.ValuesState{After: after, Done: done}
-	if err := v.Store.PutComputed(out, &next); err != nil {
+	res, err := v.Store.PutComputed(out, &next)
+	if err != nil {
 		return false, storeError{err}
 	}
+	v.Metrics.addPrices("value", res.Written, res.Kept)
 	return done, computeErr
 }
 
@@ -243,38 +334,41 @@ func (v *Valuer) pending(ctx context.Context) (int, error) {
 		if time.Since(info.Time) < v.Settle {
 			continue
 		}
-		newRec, err := v.compute(rec, info.Time)
+		newRec, prices, err := v.compute(rec, info.Time)
 		if err != nil {
+			v.Metrics.linePrices.WithLabelValues("value", "missing").Inc()
 			firstErr = fmt.Errorf("killmail %d: %w", id, err)
 			break
 		}
-		out = append(out, store.Computed{ID: id, Record: newRec})
+		out = append(out, store.Computed{ID: id, Record: newRec, Prices: prices})
 		v.Metrics.valuesKillmails.WithLabelValues("computed").Inc()
 	}
 	if len(out) > 0 {
-		if err := v.Store.PutComputed(out, nil); err != nil {
+		res, err := v.Store.PutComputed(out, nil)
+		if err != nil {
 			return 0, storeError{err}
 		}
+		v.Metrics.addPrices("value", res.Written, res.Kept)
 	}
 	return len(out), firstErr
 }
 
 // compute returns the record with its zkb replaced by the archive's hash
-// and the computed values. killTime, when known, decides how fresh the
-// price histories must be.
-func (v *Valuer) compute(rec []byte, killTime time.Time) ([]byte, error) {
+// and the computed values, and the prices of its lines from the same
+// Pricer, so they are the ones the values were summed from.
+func (v *Valuer) compute(rec []byte, killTime time.Time) ([]byte, map[int32]float64, error) {
 	var k zkbvalue.Killmail
 	if err := json.Unmarshal(rec, &k); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
-	// A history must have been fetched after the kill's price day was
-	// over; a day and a half of margin, as zKillboard adds a day the next.
-	priceDay := k.Time.Add(-3601 * time.Second).UTC().Truncate(24 * time.Hour)
-	v.fresh = priceDay.Add(36 * time.Hour)
-	v.pricer.FullHistory = k.Time.Before(v.FullHistoryBefore)
+	v.prepare(v.pricer, &k)
 	vals, err := v.pricer.Values(&k)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
+	}
+	prices, err := v.pricer.Prices(&k)
+	if err != nil {
+		return nil, nil, err
 	}
 	// The zkb object is the record's last field (killmail.Build).
 	i := bytes.LastIndex(rec, []byte(`,"zkb":`))
@@ -288,12 +382,23 @@ func (v *Valuer) compute(rec []byte, killTime time.Time) ([]byte, error) {
 	}
 	zkb := zkbvalue.ZKB(hash, vals, v.pricer.SDE.Flags(&k))
 	if i < 0 {
-		return killmail.Build(rec, zkb)
+		out, err := killmail.Build(rec, zkb)
+		return out, prices, err
 	}
 	out := make([]byte, 0, i+7+len(zkb)+1)
 	out = append(out, rec[:i+7]...)
 	out = append(out, zkb...)
-	return append(out, '}'), nil
+	return append(out, '}'), prices, nil
+}
+
+// prepare sets how a killmail is priced: how fresh its histories must be,
+// and whether with the whole history.
+func (v *Valuer) prepare(p *zkbvalue.Pricer, k *zkbvalue.Killmail) {
+	// A history must have been fetched after the kill's price day was
+	// over; a day and a half of margin, as zKillboard adds a day the next.
+	priceDay := k.Time.Add(-3601 * time.Second).UTC().Truncate(24 * time.Hour)
+	v.fresh = priceDay.Add(36 * time.Hour)
+	p.FullHistory = k.Time.Before(v.FullHistoryBefore)
 }
 
 // history is the Pricer's source: memory, then the store, then zKillboard.
@@ -314,9 +419,12 @@ func (v *Valuer) history(typeID int32) (*zkbvalue.Series, error) {
 		}
 	}
 	// Too old for this killmail (or missing): fetch, but not the same type
-	// twice in 12 hours; a recent killmail then makes do with what there is.
+	// twice in 12 hours, restarts included; a recent killmail then makes do
+	// with what there is. That is every live killmail, whose day is not
+	// over yet: its types are fetched once in 12 hours.
 	if stale != nil {
-		if at, ok := v.refetch[typeID]; ok && time.Since(at) < 12*time.Hour {
+		at, ok := v.refetch[typeID]
+		if ok && time.Since(at) < 12*time.Hour || time.Since(stale.FetchedAt) < 12*time.Hour {
 			v.cache.put(typeID, stale)
 			return &stale.Series, nil
 		}

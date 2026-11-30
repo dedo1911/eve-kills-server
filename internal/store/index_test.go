@@ -236,7 +236,7 @@ func TestComputedValues(t *testing.T) {
 	}
 	// The live feed replaces 2 meanwhile: its copy stays.
 	s.PutLive(km(2, 20200101, `{"hash":"b","totalValue":5}`), 1, 1, 2)
-	err := s.PutComputed([]Computed{
+	_, err := s.PutComputed([]Computed{
 		{ID: 1, Record: []byte(`{"killmail_id":1,"zkb":{"hash":"a","totalValue":1,"computed":true}}`)},
 		{ID: 2, Record: []byte(`{"killmail_id":2,"zkb":{"hash":"b","totalValue":99,"computed":true}}`)},
 	}, &ValuesState{After: 2})

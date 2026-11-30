@@ -77,6 +77,10 @@ func (s *Server) searchComplete() bool {
 // empty, and still not be the last: X-More says whether to go on, with
 // X-Next-Before as before.
 func (s *Server) search(w http.ResponseWriter, r *http.Request) {
+	prices, ok := pricesFlag(w, r)
+	if !ok {
+		return
+	}
 	var body searchBody
 	if r.Method == http.MethodPost {
 		dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
@@ -158,7 +162,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	// The headers go before the body, so read the page first.
 	var rows [][]byte
-	res, err := s.store.Search(q, limit, s.searchExamine, func(_ store.Ref, rec []byte) error {
+	res, err := s.store.Search(q, limit, s.searchExamine, func(ref store.Ref, rec []byte) error {
+		if prices {
+			rec = s.withPrices(true, ref.ID, rec)
+		}
 		rows = append(rows, append([]byte(nil), rec...))
 		return nil
 	})

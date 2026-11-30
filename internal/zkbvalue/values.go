@@ -87,11 +87,7 @@ func flagLocation(flag int32) int32 {
 // Values computes the value fields the way cron/3.queueProcess.php does.
 func (p *Pricer) Values(k *Killmail) (Values, error) {
 	km := KMDate(k.Time)
-	if p.FullHistory {
-		p.SetCutoff(0)
-	} else {
-		p.SetCutoff(EpochDay(k.Time.Add(-3601 * time.Second)))
-	}
+	p.setCutoffFor(k.Time)
 	items := k.Victim.Items
 	destroyed, err := p.dValue(k.ID, items, km, false)
 	if err != nil {
