@@ -192,7 +192,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		linePrices: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "evekills_killmail_prices_total",
-			Help: "Killmails whose item line prices were computed, by source (value: the value pass, with an archived killmail's values; live: a killmail from the live feed or its backfill; walk: the walk over the killmails stored before the prices existed) and result (written; missing: a type had no price history to be had, tried again later; kept: the killmail had its prices already).",
+			Help: "Killmails whose item line prices were computed, by source (value: the value pass, with an archived killmail's values; live: a killmail from the live feed or its backfill; walk: the walk over the killmails stored before the prices existed) and result (written; missing: an attempt failed, tried again later; failed: given up after its attempts, or unreadable; kept: the killmail had its prices already). Retries of failed killmails count as live.",
 		}, []string{"source", "result"}),
 		linePricesAfter: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "evekills_killmail_prices_walk_after_killmail_id",
@@ -234,7 +234,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 	zero(m.backfillKillmails, "stored", "kept")
 	zero(m.valuesKillmails, "computed", "kept")
 	for _, source := range []string{"value", "live", "walk"} {
-		for _, result := range []string{"written", "missing", "kept"} {
+		for _, result := range []string{"written", "missing", "failed", "kept"} {
 			m.linePrices.WithLabelValues(source, result)
 		}
 	}

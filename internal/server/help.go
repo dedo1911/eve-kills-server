@@ -65,7 +65,8 @@ GET  /ephemeral/{seq}.json            R2Z2-compatible: one file of the feed, as 
 prices=true on /v1/killmails/{id}, batch, /v1/killmails, search, /v1/days/{day},
 /v1/feed and the /killmails lists adds "prices": {"<typeID>": isk, ...} to zkb:
 the price of one unit of the hull and of every item type, at the kill's time,
-by zKillboard's rule, once computed (seconds after a live killmail arrives).
+by zKillboard's rule, once computed (seconds after a live killmail arrives:
+a reader at the head of the feed asks again for them).
 
 JSON Lines and batch answers are gzipped for clients that accept it.
 

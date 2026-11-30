@@ -485,7 +485,7 @@ func TestMetricsStartAtZero(t *testing.T) {
 	}
 	prices := counts(t, reg)
 	for _, source := range []string{"value", "live", "walk"} {
-		for _, result := range []string{"written", "missing", "kept"} {
+		for _, result := range []string{"written", "missing", "failed", "kept"} {
 			if n, ok := prices[source+"/"+result]; !ok || n != 0 {
 				t.Errorf("evekills_killmail_prices_total %s/%s: present %v value %v", source, result, ok, n)
 			}

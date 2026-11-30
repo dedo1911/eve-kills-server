@@ -99,9 +99,12 @@ func (s *Server) entityKillmails(kind store.Kind) http.HandlerFunc {
 		// The headers go before the body, so read the page first.
 		var rows [][]byte
 		var last int64
+		all := true
 		err := s.store.ScanIndex(iq, limit, func(ref store.Ref, rec []byte) error {
 			if prices {
-				rec = s.withPrices(true, ref.ID, rec)
+				var ok bool
+				rec, ok = s.pricedRecord(true, ref.ID, rec)
+				all = all && ok
 			}
 			rows = append(rows, append([]byte(nil), rec...))
 			last = ref.ID
@@ -116,7 +119,7 @@ func (s *Server) entityKillmails(kind store.Kind) http.HandlerFunc {
 			h.Set("X-Next-Before", strconv.FormatInt(last, 10))
 		}
 		h.Set("X-Complete", strconv.FormatBool(s.complete()))
-		h.Set("Cache-Control", "public, max-age=60")
+		h.Set("Cache-Control", cacheControl("public, max-age=60", all))
 		out := s.compressed(w, r, "application/x-ndjson")
 		defer out.Close()
 		for _, rec := range rows {
