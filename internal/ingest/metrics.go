@@ -63,6 +63,14 @@ type Metrics struct {
 	monthlyAfter      prometheus.Gauge
 	monthlyTarget     prometheus.Gauge
 	monthlyKillmails  prometheus.Counter
+	activityDone      prometheus.Gauge
+	activityAfter     prometheus.Gauge
+	activityDay       prometheus.Gauge
+	activityTarget    prometheus.Gauge
+	activityKillmails prometheus.Counter
+	activityExpired   prometheus.Counter
+	activityExpiry    prometheus.Gauge
+	activityExpiryAt  prometheus.Gauge
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -278,6 +286,38 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_monthly_backfill_killmails_total",
 			Help: "Killmails the monthly backfill has counted.",
 		}),
+		activityDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_activity_complete",
+			Help: "1 once every killmail of the days kept is in the activity heatmap statistics.",
+		}),
+		activityAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_activity_backfill_after_killmail_id",
+			Help: "The last killmail ID the activity backfill has counted; it walks the days kept in day and ID order.",
+		}),
+		activityDay: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_activity_backfill_day_timestamp_seconds",
+			Help: "Midnight UTC of the day the activity backfill is walking, 0 before it starts.",
+		}),
+		activityTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_activity_backfill_target_killmails",
+			Help: "Killmails stored on the days the activity backfill had left when it started.",
+		}),
+		activityKillmails: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_activity_backfill_killmails_total",
+			Help: "Killmails the activity backfill has counted.",
+		}),
+		activityExpired: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_activity_expired_keys_total",
+			Help: "Activity keys dropped with the days that fell out of the 92 kept.",
+		}),
+		activityExpiry: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_activity_expiry_seconds",
+			Help: "How long the last expiry pass over the activity keys took.",
+		}),
+		activityExpiryAt: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_activity_expiry_timestamp_seconds",
+			Help: "When the last expiry pass over the activity keys ended, 0 before the first.",
+		}),
 		intelExpiryAt: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "evekills_intel_expiry_timestamp_seconds",
 			Help: "When the last expiry pass over the Pilot Intel keys ended, 0 before the first.",
@@ -310,7 +350,9 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.statsDone, m.statsAfter, m.statsTarget, m.statsKillmails,
 			m.intelDone, m.intelAfter, m.intelDay, m.intelTarget, m.intelKillmails,
 			m.intelExpired, m.intelExpiry, m.intelExpiryAt,
-			m.monthlyDone, m.monthlyAfter, m.monthlyTarget, m.monthlyKillmails)
+			m.monthlyDone, m.monthlyAfter, m.monthlyTarget, m.monthlyKillmails,
+			m.activityDone, m.activityAfter, m.activityDay, m.activityTarget, m.activityKillmails,
+			m.activityExpired, m.activityExpiry, m.activityExpiryAt)
 	}
 	return m
 }

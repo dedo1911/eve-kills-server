@@ -18,6 +18,7 @@ import (
 
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
 	"github.com/dedo1911/eve-kills-server/internal/store"
+	"github.com/dedo1911/eve-kills-server/internal/zkbvalue"
 )
 
 const (
@@ -44,6 +45,10 @@ type Options struct {
 	// TypeGroups, when set, returns every ship type's group, nil until the
 	// SDE is loaded: /stats/history sums types into groups with it.
 	TypeGroups func() map[int32]int32
+	// Geography, when set, returns the systems of every constellation and
+	// region, nil until the SDE is loaded: the activity of constellations
+	// and regions sums their systems with it.
+	Geography func() *zkbvalue.Geography
 }
 
 // Server is the HTTP API.
@@ -56,8 +61,10 @@ type Server struct {
 	names    Namer
 	// typeGroups is Options.TypeGroups.
 	typeGroups func() map[int32]int32
-	mux        *http.ServeMux
-	metrics    *metrics
+	// geography is Options.Geography.
+	geography func() *zkbvalue.Geography
+	mux       *http.ServeMux
+	metrics   *metrics
 	// searchExamine caps the entries one search page reads.
 	searchExamine int
 }
@@ -82,6 +89,7 @@ func New(o Options) *Server {
 		names:    o.Names,
 
 		typeGroups: o.TypeGroups,
+		geography:  o.Geography,
 		mux:        http.NewServeMux(),
 		metrics:    newMetrics(o.Registry, o.Store),
 
@@ -105,6 +113,7 @@ func New(o Options) *Server {
 	s.alltimeRoutes()
 	s.intelRoutes()
 	s.historyRoutes()
+	s.activityRoutes()
 	// For checks from outside the pod (the kubelet uses ADMIN_ADDR).
 	s.handle("GET /healthz", "healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

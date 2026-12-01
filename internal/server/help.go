@@ -62,6 +62,12 @@ GET  /v1/characters/{id}/stats/history
                                       lost) and months, newest first (kills, points, ISK,
                                       losses, efficiency, computed); also under
                                       /v1/corporations and /v1/alliances
+GET  /v1/characters/{id}/activity?days=90
+                                      activity heatmap: kills per UTC hour and weekday (grid,
+                                      Monday first), losses, ISK, last_24h and daily totals over
+                                      the last days (1 to 90); also under /v1/corporations,
+                                      /v1/alliances, /v1/systems, /v1/constellations,
+                                      /v1/regions and /v1/ships (kills by ship type flown)
 GET  /v1/characters/intel?ids=1,2&days=30
                                       Pilot Intel of up to 250 characters over the last days
                                       days (1 to 90, 90 by default): counters, ships flown and

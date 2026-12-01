@@ -20,6 +20,7 @@ import (
 	"github.com/dedo1911/eve-kills-server/internal/intel"
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
 	"github.com/dedo1911/eve-kills-server/internal/r2z2"
+	"github.com/dedo1911/eve-kills-server/internal/stats"
 	"github.com/dedo1911/eve-kills-server/internal/store"
 	"github.com/dedo1911/eve-kills-server/internal/zkbprices"
 	"github.com/dedo1911/eve-kills-server/internal/zkbvalue"
@@ -703,5 +704,46 @@ func TestMonthlyFill(t *testing.T) {
 	}
 	if !s.MonthlyState().Done || metric(t, reg, "evekills_monthly_complete") != 1 {
 		t.Fatal("not done")
+	}
+}
+
+func TestActivityFill(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	now := time.Now().UTC()
+	var kms []store.Killmail
+	for i := int64(1); i <= 5; i++ {
+		raw := json.RawMessage(fmt.Sprintf(`{"attackers":[{"character_id":7,"ship_type_id":587}],"killmail_id":%d,"killmail_time":%q,"solar_system_id":30000142,"victim":{"character_id":%d,"ship_type_id":587}}`, i, now.Format(time.RFC3339), 100+i))
+		rec, _ := killmail.Build(raw, []byte(`{}`))
+		info, _ := killmail.Inspect(rec)
+		kms = append(kms, store.Killmail{ID: i, Day: info.Day, Record: rec})
+	}
+	s.PutHistory(kms)
+	reg := prometheus.NewRegistry()
+	f := &ActivityFill{Store: s, Log: quiet, Batch: 2, Metrics: NewMetrics(reg)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for metric(t, reg, "evekills_activity_expiry_timestamp_seconds") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no expiry pass")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !s.ActivityState().Done || metric(t, reg, "evekills_activity_complete") != 1 {
+		t.Fatal("not done")
+	}
+	// Stored after the start, all five were counted as they came.
+	if n := metric(t, reg, "evekills_activity_backfill_killmails_total"); n != 0 {
+		t.Fatalf("backfill counted %v", n)
+	}
+	days, err := s.Activity(stats.System, []int64{30000142}, killmail.DayOf(now), killmail.DayOf(now))
+	if err != nil || len(days) != 1 || days[0].Values[now.Hour()] != 5 {
+		t.Fatalf("activity: %v %v", days, err)
 	}
 }

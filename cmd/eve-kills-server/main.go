@@ -172,7 +172,11 @@ func run() error {
 	// Ship type groups for /stats/history, loaded apart from the value loop
 	// so the endpoint works with VALUES off.
 	var typeGroups atomic.Pointer[map[int32]int32]
+	// Constellations and regions for the activity heatmap, loaded the same
+	// way.
+	var geography atomic.Pointer[zkbvalue.Geography]
 	srv := server.New(server.Options{
+		Geography: geography.Load,
 		TypeGroups: func() map[int32]int32 {
 			if m := typeGroups.Load(); m != nil {
 				return *m
@@ -237,7 +241,12 @@ func run() error {
 			if !mst.Done {
 				monthlyState["backfill_after_killmail_id"] = mst.After
 			}
-			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "search_index": searchState, "values": valuesState, "prices": pricesState, "stats": statsState, "intel": intelState, "monthly": monthlyState}
+			ast := st.ActivityState()
+			activityState := map[string]any{"complete": ast.Done, "geography_loaded": geography.Load() != nil}
+			if !ast.Done {
+				activityState["backfill_day"], activityState["backfill_after_killmail_id"] = ast.Day, ast.After
+			}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "search_index": searchState, "values": valuesState, "prices": pricesState, "stats": statsState, "intel": intelState, "monthly": monthlyState, "activity": activityState}
 			if until := client.BlockedUntil(); !until.IsZero() {
 				out["r2z2_blocked_until"] = until.UTC()
 			}
@@ -402,7 +411,16 @@ func run() error {
 		wg.Go(func() {
 			loadTypeGroups(ingestCtx, *sdeURL, *userAgent, &typeGroups, log.With("component", "monthly"))
 		})
+		wg.Go(func() {
+			loadGeography(ingestCtx, *sdeURL, *userAgent, &geography, log.With("component", "activity"))
+		})
 	}
+	af := &ingest.ActivityFill{Store: st, Log: log.With("component", "activity"), Metrics: im}
+	wg.Go(func() {
+		if err := af.Run(ingestCtx); err != nil {
+			errc <- fmt.Errorf("activity: %w", err)
+		}
+	})
 	inf := &ingest.IntelFill{Store: st, Log: log.With("component", "intel"), Metrics: im}
 	wg.Go(func() {
 		if err := inf.Run(ingestCtx); err != nil {
@@ -492,6 +510,31 @@ func loadTypeGroups(ctx context.Context, sdeURL, userAgent string, into *atomic.
 			wait = time.Minute
 		} else {
 			into.Store(&m)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
+}
+
+// loadGeography keeps the constellations and regions of the activity
+// heatmap: loaded from eve-sde-server at start, again a minute after a
+// failure, then once a day for a new SDE.
+func loadGeography(ctx context.Context, sdeURL, userAgent string, into *atomic.Pointer[zkbvalue.Geography], log *slog.Logger) {
+	httpc := &http.Client{Timeout: time.Minute}
+	for {
+		wait := 24 * time.Hour
+		g, err := zkbvalue.LoadGeography(ctx, httpc, sdeURL, userAgent)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Warn("activity: loading the constellations and regions", "err", err, "retry_in", "1m")
+			wait = time.Minute
+		} else {
+			into.Store(g)
 		}
 		select {
 		case <-ctx.Done():
