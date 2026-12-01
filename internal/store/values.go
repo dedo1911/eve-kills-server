@@ -181,6 +181,7 @@ func (s *Store) PutComputed(items []Computed, st *ValuesState) (PricesResult, er
 	defer s.mu.Unlock()
 	b := s.db.NewBatch()
 	defer b.Close()
+	iw := s.newIntelWriter(b)
 	var res PricesResult
 	var cleared int64
 	for _, c := range items {
@@ -192,6 +193,9 @@ func (s *Store) PutComputed(items []Computed, st *ValuesState) (PricesResult, er
 			if known && src == SourceHistory {
 				b.Set(killmailKey(c.ID), encodeRecord(SourceHistory, c.Record), nil)
 				if err := s.statsReplace(b, c.ID, old, c.Record); err != nil {
+					return PricesResult{}, err
+				}
+				if err := iw.replace(c.ID, old, c.Record); err != nil {
 					return PricesResult{}, err
 				}
 				if c.Prices != nil {

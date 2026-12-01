@@ -50,6 +50,13 @@ tasks:
       - python3 scripts/dashboard.py > {{.KUBE}}/clusters/ore/monitoring/dashboards/eve-kills-server.yaml
       - 'echo "wrote {{.KUBE}}/clusters/ore/monitoring/dashboards/eve-kills-server.yaml: list it in clusters/ore/monitoring/kustomization.yaml if new"'
 
+  bands:
+    desc: Write internal/intel/bands.go, the security band of every solar system, from eve-sde-server (SDE_URL)
+    cmds:
+      - python3 -I scripts/bands.py > internal/intel/bands.go.new
+      - mv internal/intel/bands.go.new internal/intel/bands.go
+      - gofmt -l internal/intel
+
   test:
     desc: Run vet and the unit tests
     cmds:

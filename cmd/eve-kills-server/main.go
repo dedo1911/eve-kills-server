@@ -218,7 +218,12 @@ func run() error {
 			if !sst.Done {
 				statsState["backfill_after_killmail_id"] = sst.After
 			}
-			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "search_index": searchState, "values": valuesState, "prices": pricesState, "stats": statsState}
+			ist := st.IntelState()
+			intelState := map[string]any{"complete": ist.Done}
+			if !ist.Done {
+				intelState["backfill_day"], intelState["backfill_after_killmail_id"] = ist.Day, ist.After
+			}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "search_index": searchState, "values": valuesState, "prices": pricesState, "stats": statsState, "intel": intelState}
 			if until := client.BlockedUntil(); !until.IsZero() {
 				out["r2z2_blocked_until"] = until.UTC()
 			}
@@ -371,6 +376,12 @@ func run() error {
 	wg.Go(func() {
 		if err := sf.Run(ingestCtx); err != nil {
 			errc <- fmt.Errorf("stats: %w", err)
+		}
+	})
+	inf := &ingest.IntelFill{Store: st, Log: log.With("component", "intel"), Metrics: im}
+	wg.Go(func() {
+		if err := inf.Run(ingestCtx); err != nil {
+			errc <- fmt.Errorf("intel: %w", err)
 		}
 	})
 	// The two index backfills one after the other: both read every record.

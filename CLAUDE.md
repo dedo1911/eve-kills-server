@@ -69,6 +69,7 @@ internal/r2z2          R2Z2 client: shared rate limiter, Urgent priority, 403/42
 internal/ingest        live feed, backfill, history import, value pass and item prices, stats backfill
 internal/store         Pebble keys, day, participant and search indexes, statistics, versions
 internal/stats         statistics records and the summing merge operator
+internal/intel         Pilot Intel: per character counters of the last 92 days, security bands
 internal/killmail      killmail parsing and the stored record format
 internal/zkbvalue      zKillboard's value, points and flag code, ported from PHP
 internal/zkbprices     zKillboard's daily price histories
@@ -76,6 +77,7 @@ internal/names         names from ESI and ship names from eve-sde-server, cached
 internal/server        the API, the zKillboard, R2Z2 and eve-kill shapes, metrics
 internal/wk            the wanderer-kills API: SSE and Phoenix Channels
 scripts/dashboard.py   the Grafana dashboard (uid eve-kills-server)
+scripts/bands.py       internal/intel/bands.go from the SDE (task bands)
 ```
 
 ## Invariants
@@ -103,7 +105,8 @@ scripts/dashboard.py   the Grafana dashboard (uid eve-kills-server)
   and `formatVersion` (`internal/zkbprices`) start their rebuild or walk
   over on the next start: about an hour for the index, many hours for the
   value pass and the statistics on 96 million killmails. Bump one only when the stored data
-  is really wrong, and say so in the commit.
+  is really wrong, and say so in the commit. `intelVersion` is the cheap one:
+  its backfill reads only the 92 days kept, a few minutes.
 - **Keys are documented.** Every key prefix is listed in README's Storage
   section. A new one goes there, and must not collide with the others.
 - **Live data is never overwritten by computed data.** A killmail from the
@@ -118,7 +121,9 @@ scripts/dashboard.py   the Grafana dashboard (uid eve-kills-server)
 - **zKillboard's code is ported, not reinvented.** `internal/zkbvalue`
   follows zKillboard at commit f90a16e8, hand-set prices included
   (`fixed.go`). When zKillboard changes, port the change and record the new
-  commit in README.
+  commit in README. The security bands of Pilot Intel are zKillboard's
+  location labels (`cron/3.queueProcess.php`), applied to the SDE's systems by
+  `scripts/bands.py`.
 - **Counters start at zero.** Every labelled counter is created with all its
   label values at startup, so `increase()` sees a jump in the first scrape.
   A series born at its first `Add` hides it.

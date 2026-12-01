@@ -334,6 +334,37 @@ ts(16, 8, "Killmails served", "Killmails sent by the API, the compatible one inc
    stack=True)
 y[0] += 8
 
+# Pilot Intel: per character counters of the last 92 days.
+row("Pilot Intel")
+INTEL = 'route="characters_intel"'
+gauge(0, 8, "Intel backfill by replica", "How far the backfill of the Pilot Intel keys has got over the "
+      "killmails of the 92 days kept, per replica. A few minutes on the first start or after a version bump; "
+      "killmails stored meanwhile are counted as they come.",
+      f"({m('evekills_intel_complete')} == 1) or on (pod) clamp_max({m('evekills_intel_backfill_killmails_total')}"
+      f" / on (pod) {m('evekills_intel_backfill_target_killmails')}, 1)")
+stat(8, 4, "Intel requests/s", "Requests to /v1/characters/intel, every replica. One request asks for up to "
+     "250 characters.", f"sum({rate('evekills_requests_total', INTEL)}) or vector(0)", "reqps", 2)
+stat(12, 4, "Intel errors", "Answers of /v1/characters/intel with a 5xx in the time range.",
+     f"sum(increase({m('evekills_requests_total', INTEL + ',code=~\"5..\"')}[$__range])) or vector(0)", "short", 0,
+     [{"color": OK, "value": None}, {"color": BAD, "value": 1}], graph="none")
+stat(16, 4, "Last expiry", "Time since the last pass that drops the day falling out of the 92 kept, oldest "
+     "replica. It runs at the first hourly check after midnight UTC.",
+     f"time() - min({m('evekills_intel_expiry_timestamp_seconds')} > 0)", "s", 0,
+     [{"color": OK, "value": None}, {"color": WARN, "value": 26 * 3600}, {"color": BAD, "value": 50 * 3600}],
+     graph="none")
+stat(20, 4, "Keys expired", "Pilot Intel keys dropped in the time range: a day of counters, ships and targets, "
+     "and the last use and loss of ships not seen for 92 days.",
+     f"sum(increase({m('evekills_intel_expired_keys_total')}[$__range])) or vector(0)", "short", 0, graph="none")
+y[0] += 4
+ts(0, 12, "Intel latency", "Time to answer /v1/characters/intel, whatever the number of characters asked.",
+   quantiles("evekills_request_duration_seconds", INTEL), "s", overrides=QUANTILES)
+ts(12, 12, "Killmails counted", "Killmails counted for Pilot Intel per second: as they are stored, and by the "
+   "backfill.",
+   [target(f"sum by (pod) ({rate('evekills_intel_stored_killmails_total')})", "{{pod}} stored"),
+    target(f"sum by (pod) ({rate('evekills_intel_backfill_killmails_total')})", "{{pod}} backfill", "B")],
+   "short", stack=True)
+y[0] += 8
+
 # wanderer-kills compatibility
 row("wanderer-kills compatibility")
 stat(0, 6, "WebSocket clients", "Phoenix sockets: Wanderer (v2) and wanderer-notifier (v1).",

@@ -57,6 +57,12 @@ GET  /v1/characters/{id}/stats/alltime
 GET  /v1/characters/stats/alltime?ids=1,2
                                       the same for up to 100 IDs, without the lists
                                       (also POST, and under /v1/corporations and /v1/alliances)
+GET  /v1/characters/intel?ids=1,2&days=30
+                                      Pilot Intel of up to 250 characters over the last days
+                                      days (1 to 90, 90 by default): counters, ships flown and
+                                      lost, top 10 targets, the 5 ships used last with their
+                                      last loss; "complete" is false until its backfill is done
+POST /v1/characters/intel             same, body {"ids": [1, 2], "days": 30}
 GET  /healthz                         ok while the server runs
 GET  /ephemeral/sequence.json         R2Z2-compatible: the newest sequence stored
 GET  /ephemeral/{seq}.json            R2Z2-compatible: one file of the feed, as R2Z2 serves it,

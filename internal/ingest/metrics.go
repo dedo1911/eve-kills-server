@@ -51,6 +51,14 @@ type Metrics struct {
 	statsAfter        prometheus.Gauge
 	statsTarget       prometheus.Gauge
 	statsKillmails    prometheus.Counter
+	intelDone         prometheus.Gauge
+	intelAfter        prometheus.Gauge
+	intelDay          prometheus.Gauge
+	intelTarget       prometheus.Gauge
+	intelKillmails    prometheus.Counter
+	intelExpired      prometheus.Counter
+	intelExpiry       prometheus.Gauge
+	intelExpiryAt     prometheus.Gauge
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -222,6 +230,38 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_stats_backfill_killmails_total",
 			Help: "Killmails the stats backfill has counted.",
 		}),
+		intelDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_intel_complete",
+			Help: "1 once every stored killmail of the days Pilot Intel keeps is counted.",
+		}),
+		intelAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_intel_backfill_after_killmail_id",
+			Help: "The last killmail ID the intel backfill has counted; it walks the days kept in day order, then ID order.",
+		}),
+		intelDay: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_intel_backfill_day_timestamp_seconds",
+			Help: "Midnight UTC of the day the intel backfill is walking, 0 before it starts.",
+		}),
+		intelTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_intel_backfill_target_killmails",
+			Help: "Killmails stored on the days the intel backfill had left when it started.",
+		}),
+		intelKillmails: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_intel_backfill_killmails_total",
+			Help: "Killmails the intel backfill has counted.",
+		}),
+		intelExpired: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_intel_expired_keys_total",
+			Help: "Pilot Intel keys dropped because their day, or their ship's last use and loss, fell out of the days kept.",
+		}),
+		intelExpiry: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_intel_expiry_seconds",
+			Help: "How long the last expiry pass over the Pilot Intel keys took.",
+		}),
+		intelExpiryAt: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_intel_expiry_timestamp_seconds",
+			Help: "When the last expiry pass over the Pilot Intel keys ended, 0 before the first.",
+		}),
 	}
 	// Every result starts at 0: rate() and increase() count nothing for a
 	// series until its second sample, so a series born at its first Add
@@ -247,7 +287,9 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.searchDone, m.searchAfter, m.searchTarget, m.searchKillmails,
 			m.valuesKillmails, m.valuesAfter, m.valuesTarget, m.valuesDone, m.priceTypes, m.priceRequests, m.priceBlocked,
 			m.linePrices, m.linePricesAfter, m.linePricesTarget, m.linePricesDone,
-			m.statsDone, m.statsAfter, m.statsTarget, m.statsKillmails)
+			m.statsDone, m.statsAfter, m.statsTarget, m.statsKillmails,
+			m.intelDone, m.intelAfter, m.intelDay, m.intelTarget, m.intelKillmails,
+			m.intelExpired, m.intelExpiry, m.intelExpiryAt)
 	}
 	return m
 }

@@ -17,6 +17,7 @@ import (
 
 	"github.com/prometheus/client_golang/prometheus"
 
+	"github.com/dedo1911/eve-kills-server/internal/intel"
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
 	"github.com/dedo1911/eve-kills-server/internal/r2z2"
 	"github.com/dedo1911/eve-kills-server/internal/store"
@@ -616,4 +617,65 @@ func TestStatsFillWaitsForReady(t *testing.T) {
 	if err := <-done; err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestIntelFill(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	today := time.Now().UTC().Format(time.RFC3339)
+	var kms []store.Killmail
+	for i := int64(1); i <= 5; i++ {
+		raw := json.RawMessage(fmt.Sprintf(`{"attackers":[{"character_id":7,"ship_type_id":587}],"killmail_id":%d,"killmail_time":%q,"victim":{"character_id":%d,"ship_type_id":587}}`, i, today, 100+i))
+		rec, _ := killmail.Build(raw, []byte(`{}`))
+		info, _ := killmail.Inspect(rec)
+		kms = append(kms, store.Killmail{ID: i, Day: info.Day, Record: rec})
+	}
+	s.PutHistory(kms)
+	reg := prometheus.NewRegistry()
+	f := &IntelFill{Store: s, Log: quiet, Batch: 2, Metrics: NewMetrics(reg)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.Run(ctx) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for metric(t, reg, "evekills_intel_expiry_timestamp_seconds") == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("no expiry pass")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if !s.IntelState().Done || metric(t, reg, "evekills_intel_complete") != 1 {
+		t.Fatal("not done")
+	}
+	// Stored after the start, all five were counted as they came.
+	if n := metric(t, reg, "evekills_intel_backfill_killmails_total"); n != 0 {
+		t.Fatalf("backfill counted %v", n)
+	}
+	p, err := s.Intel(7, 0)
+	if err != nil || p.Counts[intel.Kills] != 5 {
+		t.Fatalf("intel: %v %v", p.Counts, err)
+	}
+}
+
+// metric reads a gauge or counter without labels.
+func metric(t *testing.T, reg *prometheus.Registry, name string) float64 {
+	t.Helper()
+	families, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, f := range families {
+		if f.GetName() == name {
+			m := f.GetMetric()[0]
+			if m.GetGauge() != nil {
+				return m.GetGauge().GetValue()
+			}
+			return m.GetCounter().GetValue()
+		}
+	}
+	t.Fatalf("no metric %s", name)
+	return 0
 }

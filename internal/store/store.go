@@ -23,6 +23,8 @@
 //	q, a, m prices      the price of every item line of a killmail, see prices.go
 //	t, r, u, y          statistics per character, corporation and alliance (package stats)
 //	x, m stats          which killmails the statistics count, see stats.go
+//	j, l, o, L          Pilot Intel per character, the last 92 days (package intel)
+//	z, m intel          which killmails Pilot Intel counts, see intel.go
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -140,6 +142,11 @@ type Store struct {
 	statsDone  atomic.Bool
 	statsAfter atomic.Int64
 
+	intelDone   atomic.Bool
+	intelDay    atomic.Uint32
+	intelAfter  atomic.Int64
+	intelStored atomic.Int64
+
 	// pricesMarked counts the killmails waiting for their prices (a keys).
 	pricesMarked atomic.Int64
 }
@@ -197,6 +204,10 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, err
 	}
 	if err := s.openPrices(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openIntel(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -299,6 +310,7 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 	written = !(keepLive && known && src == SourceLive)
 	b := s.db.NewBatch()
 	defer b.Close()
+	iw := s.newIntelWriter(b)
 	var marked int64
 	if written {
 		b.Set(killmailKey(km.ID), encodeRecord(SourceLive, km.Record), nil)
@@ -313,8 +325,14 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 			if err := s.statsReplace(b, km.ID, old, km.Record); err != nil {
 				return false, false, err
 			}
+			if err := iw.replace(km.ID, old, km.Record); err != nil {
+				return false, false, err
+			}
 		} else {
 			s.statsNew(b, km.ID, km.Record)
+			if err := iw.add(km.ID, km.Record); err != nil {
+				return false, false, err
+			}
 		}
 	}
 	var feed [16]byte
@@ -331,6 +349,7 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 		return false, false, err
 	}
 	s.applyCounts(delta)
+	s.intelStored.Add(iw.counted)
 	s.pricesMarked.Add(marked)
 	if seq > s.lastSeq.Load() {
 		s.lastSeq.Store(seq)
@@ -440,6 +459,7 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 	defer s.mu.Unlock()
 	b := s.db.NewBatch()
 	defer b.Close()
+	iw := s.newIntelWriter(b)
 	delta := map[killmail.Day]int64{}
 	for _, km := range kms {
 		known, err := s.exists(km.ID)
@@ -454,6 +474,9 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 		b.Set(pendingKey(km.ID), nil, nil)
 		s.index(b, km)
 		s.statsNew(b, km.ID, km.Record)
+		if err := iw.add(km.ID, km.Record); err != nil {
+			return 0, err
+		}
 		delta[km.Day]++
 		inserted++
 	}
@@ -465,6 +488,7 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 		return 0, err
 	}
 	s.applyCounts(delta)
+	s.intelStored.Add(iw.counted)
 	return inserted, nil
 }
 
