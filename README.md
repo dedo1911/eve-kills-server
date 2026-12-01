@@ -80,12 +80,13 @@ POST /v1/characters/stats                same, body {"ids": [...], "from": "YYYY
 GET  /v1/characters/{id}/stats/alltime   all-time statistics, in eve-kill's shape
 GET  /v1/characters/stats/alltime?ids=   the same for up to 100 characters, without the lists
 POST /v1/characters/stats/alltime        same, body {"ids": [...]}
+GET  /v1/characters/{id}/stats/history   kills and losses by group of the victim's ship, and per month
 GET  /v1/characters/intel?ids=1,2,3      Pilot Intel of up to 250 characters over the last 90 days
 POST /v1/characters/intel                same, body {"ids": [...], "days": 30}
 GET  /healthz                            ok while the server runs
 ```
 
-The seven `/v1/characters/` routes before `/intel` also answer under
+The eight `/v1/characters/` routes before `/intel` also answer under
 `/v1/corporations/` and `/v1/alliances/`.
 
 - **By ID.** An unknown or badly written ID (`0123`) is a 404 with
@@ -186,6 +187,22 @@ The seven `/v1/characters/` routes before `/intel` also answer under
   the stats backfill are done. The numbers come from zKillboard's whole
   archive, so they are higher than eve-kill's: for one character checked,
   58,363 kills against eve-kill's 55,669.
+- **History.** `/stats/history` answers what zKillboard's entity page
+  shows: `groups`, the ship groups of the victims the entity killed and of
+  the ships it lost (structures included), each with `group_id`, `killed`
+  and `lost`, most killed first; and `months`, newest first, each with
+  `year`, `month`, `kills`, `points`, `isk_destroyed`, `losses`,
+  `points_lost`, `isk_lost`, `efficiency` (ISK destroyed over destroyed and
+  lost, in percent with one decimal, as zKillboard counts it) and
+  `computed`, how many of the month's kills and losses are archived
+  killmails whose points and ISK were computed here rather than sent by
+  zKillboard. A killmail counts once for each character, corporation and
+  alliance on it, with its full points and value, and membership is the one
+  on the killmail. Groups come from the SDE at read time (`group_id` 0 for a
+  type it does not know); the site names them. `complete` is false until
+  the history import, the value pass and the monthly backfill are done and
+  the groups are loaded. The largest alliances read in well under a
+  millisecond on 92 days of killmails.
 - **Pilot Intel.** `/v1/characters/intel` answers, for up to 250
   characters, what Capsuleers' Pilot Intel needs about their last `days`
   days (1 to 90, 90 by default): the window starts at midnight UTC `days`
@@ -574,6 +591,21 @@ write never waits for eve-sde-server; a new SDE that moves a system across a
 band needs the task run again, and `intelVersion` bumped only if the counts
 of the days kept should change.
 
+**Monthly statistics** ([internal/stats/monthly.go](internal/stats/monthly.go),
+[internal/store/monthly.go](internal/store/monthly.go)). The months and the
+ship types killed of `/stats/history` are sums like the totals, written in
+the same batch and moved the same way when a killmail is stored again, but a
+family of their own: they have their own version, their own `e` mark and
+their own backfill, so adding them did not count the totals again, and a new
+`monthlyVersion` counts the archive again without touching them. The
+backfill walks the stored killmails in ID order once the value pass is done;
+on 92 days of killmails it counted 24,000 a second on a desktop, which makes
+about an hour and a quarter for the whole archive there, and more in the
+cluster. The ship types lost are the losses of `u`, so they need no key of
+their own. The groups are read from eve-sde-server at start and once a day
+(`types`, `typeID` and `groupID` only), apart from the value loop, so the
+endpoint works with `VALUES` off.
+
 ### First start
 
 On an empty database the live feed starts at the head (`LIVE_START=latest`)
@@ -654,6 +686,11 @@ L <char:4> <ship:4>                      ... last use and last loss of a ship ty
                                          <used at:4> <id:8> <lost at:4> <id:8>
 z <id:8>            killmail counted for Pilot Intel ahead of its backfill, empty value
 m intel             Pilot Intel version, done flag and backfill position (day and ID)
+b <kind:1> <entity:4> <month:4>    one month (yyyymm): kills, points, ISK destroyed, losses,
+                                   points and ISK lost, killmails with computed values
+f <kind:1> <entity:4> <type:4>     killmails on which the entity killed a victim of this type
+e <id:8>            killmail counted in the monthly statistics ahead of their backfill, empty value
+m monthly           monthly statistics version, done flag and backfill position
 ```
 
 The merge operator sums the values element by element. Pebble records the
@@ -694,6 +731,7 @@ in November 2026:
 | statistics | at most about 4 GB |
 | prices of the item lines | about 7 to 9 GB, estimated |
 | Pilot Intel, the 92 days kept | about 76 MB |
+| monthly statistics | about 0.5 GB for the months, at most 1.4 GB for the types killed |
 
 The index was measured on two days (10 June 2025 and 18 November 2026,
 28,000 killmails): 4 to 6 characters a killmail, 50 bytes a killmail for
@@ -728,6 +766,14 @@ Pilot Intel was measured on the 92 days from 1 September to 1 December 2026
 ships 19.1 MB (2.20 million), the targets 22.9 MB (2.36 million) and the last
 uses and losses 18.8 MB (0.96 million). It keeps about that size: the expiry
 drops about 58,000 keys a night.
+
+The monthly statistics were measured on the same 92 days: the months take
+7.8 MB (397,000 keys, 5.3 bytes a killmail) and the types killed 21.0 MB
+(2.87 million keys, 14.3 bytes a killmail). A month is a key of its own, so
+the months grow with the archive: about 0.5 GB for 96.5 million killmails.
+The types killed are an upper bound at 1.4 GB: like the ships of `u`, the same
+entity kills the same types again, so over a longer period they take less
+for each killmail.
 
 The same killmails measured in other shapes, for comparison:
 
@@ -864,6 +910,10 @@ On `ADMIN_ADDR`, `/metrics`:
   are stored; `evekills_intel_expired_keys_total`, `evekills_intel_expiry_seconds`
   and `evekills_intel_expiry_timestamp_seconds`: the daily expiry. Its requests
   are `route="characters_intel"` in the request metrics.
+- `evekills_monthly_complete`, `evekills_monthly_backfill_after_killmail_id`,
+  `evekills_monthly_backfill_target_killmail_id`, `evekills_monthly_backfill_killmails_total`:
+  the backfill of the monthly statistics; their requests are `route` ending in
+  `_history` (`characters_history`, `corporations_history`, `alliances_history`)
 - `evekills_compat_connections{kind=sse|v1|v2}`, `evekills_compat_killmails_sent_total{kind}`,
   `evekills_compat_preloads_total`, `evekills_compat_dropped_subscribers_total`,
   `evekills_compat_frames_total{event}`, `evekills_compat_killmail_lookups_total{result}`

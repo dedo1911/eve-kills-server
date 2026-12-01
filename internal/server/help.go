@@ -57,6 +57,11 @@ GET  /v1/characters/{id}/stats/alltime
 GET  /v1/characters/stats/alltime?ids=1,2
                                       the same for up to 100 IDs, without the lists
                                       (also POST, and under /v1/corporations and /v1/alliances)
+GET  /v1/characters/{id}/stats/history
+                                      as zKillboard's entity page: groups (group_id, killed,
+                                      lost) and months, newest first (kills, points, ISK,
+                                      losses, efficiency, computed); also under
+                                      /v1/corporations and /v1/alliances
 GET  /v1/characters/intel?ids=1,2&days=30
                                       Pilot Intel of up to 250 characters over the last days
                                       days (1 to 90, 90 by default): counters, ships flown and

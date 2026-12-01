@@ -41,6 +41,9 @@ type Options struct {
 	Status func() any
 	// Names, when set, names the lists of /stats/alltime.
 	Names Namer
+	// TypeGroups, when set, returns every ship type's group, nil until the
+	// SDE is loaded: /stats/history sums types into groups with it.
+	TypeGroups func() map[int32]int32
 }
 
 // Server is the HTTP API.
@@ -51,8 +54,10 @@ type Server struct {
 	maxBatch int
 	status   func() any
 	names    Namer
-	mux      *http.ServeMux
-	metrics  *metrics
+	// typeGroups is Options.TypeGroups.
+	typeGroups func() map[int32]int32
+	mux        *http.ServeMux
+	metrics    *metrics
 	// searchExamine caps the entries one search page reads.
 	searchExamine int
 }
@@ -75,8 +80,10 @@ func New(o Options) *Server {
 		maxBatch: o.MaxBatch,
 		status:   o.Status,
 		names:    o.Names,
-		mux:      http.NewServeMux(),
-		metrics:  newMetrics(o.Registry, o.Store),
+
+		typeGroups: o.TypeGroups,
+		mux:        http.NewServeMux(),
+		metrics:    newMetrics(o.Registry, o.Store),
 
 		searchExamine: DefaultSearchExamine,
 	}
@@ -97,6 +104,7 @@ func New(o Options) *Server {
 	s.entityRoutes()
 	s.alltimeRoutes()
 	s.intelRoutes()
+	s.historyRoutes()
 	// For checks from outside the pod (the kubelet uses ADMIN_ADDR).
 	s.handle("GET /healthz", "healthz", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/plain; charset=utf-8")

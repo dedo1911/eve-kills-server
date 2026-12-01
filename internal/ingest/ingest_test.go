@@ -679,3 +679,29 @@ func metric(t *testing.T, reg *prometheus.Registry, name string) float64 {
 	t.Fatalf("no metric %s", name)
 	return 0
 }
+
+func TestMonthlyFill(t *testing.T) {
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	ready := atomic.Bool{}
+	reg := prometheus.NewRegistry()
+	f := &MonthlyFill{Store: s, Log: quiet, Ready: ready.Load, Metrics: NewMetrics(reg)}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- f.Run(ctx) }()
+	time.Sleep(50 * time.Millisecond)
+	if s.MonthlyState().Done {
+		t.Fatal("ran before ready")
+	}
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	ready.Store(true)
+	if err := f.Run(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if !s.MonthlyState().Done || metric(t, reg, "evekills_monthly_complete") != 1 {
+		t.Fatal("not done")
+	}
+}

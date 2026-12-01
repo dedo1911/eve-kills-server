@@ -59,6 +59,10 @@ type Metrics struct {
 	intelExpired      prometheus.Counter
 	intelExpiry       prometheus.Gauge
 	intelExpiryAt     prometheus.Gauge
+	monthlyDone       prometheus.Gauge
+	monthlyAfter      prometheus.Gauge
+	monthlyTarget     prometheus.Gauge
+	monthlyKillmails  prometheus.Counter
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -258,6 +262,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_intel_expiry_seconds",
 			Help: "How long the last expiry pass over the Pilot Intel keys took.",
 		}),
+		monthlyDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_monthly_complete",
+			Help: "1 once every stored killmail is in the monthly statistics per character, corporation and alliance.",
+		}),
+		monthlyAfter: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_monthly_backfill_after_killmail_id",
+			Help: "The last killmail ID the monthly backfill has counted; it walks the stored killmails in ID order.",
+		}),
+		monthlyTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_monthly_backfill_target_killmail_id",
+			Help: "The highest killmail ID stored when the monthly backfill started: where it ends.",
+		}),
+		monthlyKillmails: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_monthly_backfill_killmails_total",
+			Help: "Killmails the monthly backfill has counted.",
+		}),
 		intelExpiryAt: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "evekills_intel_expiry_timestamp_seconds",
 			Help: "When the last expiry pass over the Pilot Intel keys ended, 0 before the first.",
@@ -289,7 +309,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.linePrices, m.linePricesAfter, m.linePricesTarget, m.linePricesDone,
 			m.statsDone, m.statsAfter, m.statsTarget, m.statsKillmails,
 			m.intelDone, m.intelAfter, m.intelDay, m.intelTarget, m.intelKillmails,
-			m.intelExpired, m.intelExpiry, m.intelExpiryAt)
+			m.intelExpired, m.intelExpiry, m.intelExpiryAt,
+			m.monthlyDone, m.monthlyAfter, m.monthlyTarget, m.monthlyKillmails)
 	}
 	return m
 }

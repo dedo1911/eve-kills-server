@@ -146,3 +146,28 @@ func lines(ctx context.Context, client *http.Client, url, userAgent string, fn f
 	}
 	return sc.Err()
 }
+
+// LoadTypeGroups reads every type's group from eve-sde-server: what the
+// monthly statistics need to sum ship types into groups at read time.
+func LoadTypeGroups(ctx context.Context, client *http.Client, baseURL, userAgent string) (map[int32]int32, error) {
+	base := strings.TrimRight(baseURL, "/")
+	out := map[int32]int32{}
+	err := lines(ctx, client, base+"/v1/tables/types?fields=typeID,groupID", userAgent, func(b []byte) error {
+		var t struct {
+			Type  int32 `json:"typeID"`
+			Group int32 `json:"groupID"`
+		}
+		if err := json.Unmarshal(b, &t); err != nil {
+			return err
+		}
+		out[t.Type] = t.Group
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return nil, fmt.Errorf("zkbvalue: %s has no types", base)
+	}
+	return out, nil
+}

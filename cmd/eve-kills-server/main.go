@@ -169,7 +169,16 @@ func run() error {
 		Metrics: names.NewMetrics(reg),
 	}
 
+	// Ship type groups for /stats/history, loaded apart from the value loop
+	// so the endpoint works with VALUES off.
+	var typeGroups atomic.Pointer[map[int32]int32]
 	srv := server.New(server.Options{
+		TypeGroups: func() map[int32]int32 {
+			if m := typeGroups.Load(); m != nil {
+				return *m
+			}
+			return nil
+		},
 		Names:    resolver,
 		Store:    st,
 		Logger:   log,
@@ -223,7 +232,12 @@ func run() error {
 			if !ist.Done {
 				intelState["backfill_day"], intelState["backfill_after_killmail_id"] = ist.Day, ist.After
 			}
-			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "search_index": searchState, "values": valuesState, "prices": pricesState, "stats": statsState, "intel": intelState}
+			mst := st.MonthlyState()
+			monthlyState := map[string]any{"complete": mst.Done}
+			if !mst.Done {
+				monthlyState["backfill_after_killmail_id"] = mst.After
+			}
+			out := map[string]any{"live": liveState, "backfill": backfillState, "history": historyState, "index": indexState, "search_index": searchState, "values": valuesState, "prices": pricesState, "stats": statsState, "intel": intelState, "monthly": monthlyState}
 			if until := client.BlockedUntil(); !until.IsZero() {
 				out["r2z2_blocked_until"] = until.UTC()
 			}
@@ -378,6 +392,17 @@ func run() error {
 			errc <- fmt.Errorf("stats: %w", err)
 		}
 	})
+	mf := &ingest.MonthlyFill{Store: st, Log: log.With("component", "monthly"), Metrics: im, Ready: sf.Ready}
+	wg.Go(func() {
+		if err := mf.Run(ingestCtx); err != nil {
+			errc <- fmt.Errorf("monthly: %w", err)
+		}
+	})
+	if *sdeURL != "" {
+		wg.Go(func() {
+			loadTypeGroups(ingestCtx, *sdeURL, *userAgent, &typeGroups, log.With("component", "monthly"))
+		})
+	}
 	inf := &ingest.IntelFill{Store: st, Log: log.With("component", "intel"), Metrics: im}
 	wg.Go(func() {
 		if err := inf.Run(ingestCtx); err != nil {
@@ -449,4 +474,29 @@ func serve(s *http.Server, ln net.Listener) error {
 		return err
 	}
 	return nil
+}
+
+// loadTypeGroups keeps the ship type groups of /stats/history: loaded from
+// eve-sde-server at start, again a minute after a failure, then once a day
+// for a new SDE.
+func loadTypeGroups(ctx context.Context, sdeURL, userAgent string, into *atomic.Pointer[map[int32]int32], log *slog.Logger) {
+	httpc := &http.Client{Timeout: time.Minute}
+	for {
+		wait := 24 * time.Hour
+		m, err := zkbvalue.LoadTypeGroups(ctx, httpc, sdeURL, userAgent)
+		if err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Warn("monthly: loading the ship type groups", "err", err, "retry_in", "1m")
+			wait = time.Minute
+		} else {
+			into.Store(&m)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(wait):
+		}
+	}
 }

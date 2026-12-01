@@ -25,6 +25,8 @@
 //	x, m stats          which killmails the statistics count, see stats.go
 //	j, l, o, L          Pilot Intel per character, the last 92 days (package intel)
 //	z, m intel          which killmails Pilot Intel counts, see intel.go
+//	b, f                monthly statistics and ship types killed (package stats)
+//	e, m monthly        which killmails the monthly statistics count, see monthly.go
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -142,6 +144,9 @@ type Store struct {
 	statsDone  atomic.Bool
 	statsAfter atomic.Int64
 
+	monthlyDone  atomic.Bool
+	monthlyAfter atomic.Int64
+
 	intelDone   atomic.Bool
 	intelDay    atomic.Uint32
 	intelAfter  atomic.Int64
@@ -208,6 +213,10 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, err
 	}
 	if err := s.openIntel(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openMonthly(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -325,11 +334,15 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 			if err := s.statsReplace(b, km.ID, old, km.Record); err != nil {
 				return false, false, err
 			}
+			if err := s.monthlyReplace(b, km.ID, old, km.Record); err != nil {
+				return false, false, err
+			}
 			if err := iw.replace(km.ID, old, km.Record); err != nil {
 				return false, false, err
 			}
 		} else {
 			s.statsNew(b, km.ID, km.Record)
+			s.monthlyNew(b, km.ID, km.Record)
 			if err := iw.add(km.ID, km.Record); err != nil {
 				return false, false, err
 			}
@@ -474,6 +487,7 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 		b.Set(pendingKey(km.ID), nil, nil)
 		s.index(b, km)
 		s.statsNew(b, km.ID, km.Record)
+		s.monthlyNew(b, km.ID, km.Record)
 		if err := iw.add(km.ID, km.Record); err != nil {
 			return 0, err
 		}

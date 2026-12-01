@@ -102,7 +102,7 @@ scripts/bands.py       internal/intel/bands.go from the SDE (task bands)
   records the merger's name in the database and refuses to open it with
   another. Renaming it locks both replicas out of their data.
 - **A version bump is hours of work in production.** `indexVersion`,
-  `searchIndexVersion`, `valuesVersion`, `statsVersion` and `pricesVersion` (`internal/store`)
+  `searchIndexVersion`, `valuesVersion`, `statsVersion`, `monthlyVersion` and `pricesVersion` (`internal/store`)
   and `formatVersion` (`internal/zkbprices`) start their rebuild or walk
   over on the next start: about an hour for the index, many hours for the
   value pass and the statistics on 96 million killmails. Bump one only when the stored data

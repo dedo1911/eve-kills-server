@@ -195,6 +195,9 @@ func (s *Store) PutComputed(items []Computed, st *ValuesState) (PricesResult, er
 				if err := s.statsReplace(b, c.ID, old, c.Record); err != nil {
 					return PricesResult{}, err
 				}
+				if err := s.monthlyReplace(b, c.ID, old, c.Record); err != nil {
+					return PricesResult{}, err
+				}
 				if err := iw.replace(c.ID, old, c.Record); err != nil {
 					return PricesResult{}, err
 				}

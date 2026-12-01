@@ -365,6 +365,23 @@ ts(12, 12, "Killmails counted", "Killmails counted for Pilot Intel per second: a
    "short", stack=True)
 y[0] += 8
 
+# Entity history: /stats/history, the monthly statistics.
+row("Entity history")
+HIST = 'route=~".+_history"'
+gauge(0, 8, "Monthly backfill by replica", "How far the backfill of the monthly statistics (/stats/history) "
+      "has got, by killmail ID, per replica. It starts once the value pass is done and walks the whole archive: "
+      "about an hour on a desktop, more in the cluster. Killmails stored meanwhile are counted as they come.",
+      f"({m('evekills_monthly_complete')} == 1) or on (pod) clamp_max({m('evekills_monthly_backfill_after_killmail_id')}"
+      f" / on (pod) {m('evekills_monthly_backfill_target_killmail_id')}, 1)")
+stat(8, 4, "History requests/s", "Requests to /stats/history of characters, corporations and alliances, every "
+     "replica.", f"sum({rate('evekills_requests_total', HIST)}) or vector(0)", "reqps", 2)
+stat(12, 4, "History errors", "Answers of /stats/history with a 5xx in the time range.",
+     f"sum(increase({m('evekills_requests_total', HIST + ',code=~\"5..\"')}[$__range])) or vector(0)", "short", 0,
+     [{"color": OK, "value": None}, {"color": BAD, "value": 1}], graph="none")
+ts(16, 8, "History latency", "Time to answer /stats/history.",
+   quantiles("evekills_request_duration_seconds", HIST), "s", overrides=QUANTILES, h=4)
+y[0] += 4
+
 # wanderer-kills compatibility
 row("wanderer-kills compatibility")
 stat(0, 6, "WebSocket clients", "Phoenix sockets: Wanderer (v2) and wanderer-notifier (v1).",
