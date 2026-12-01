@@ -201,8 +201,9 @@ The eight `/v1/characters/` routes before `/intel` also answer under
   on the killmail. Groups come from the SDE at read time (`group_id` 0 for a
   type it does not know); the site names them. `complete` is false until
   the history import, the value pass and the monthly backfill are done and
-  the groups are loaded. The largest alliances read in well under a
-  millisecond on 92 days of killmails.
+  the groups are loaded. On the whole archive Goonswarm (199 months, 113
+  groups, 41 KB) answers in 60 to 140 ms from outside the cluster, and the
+  server's p95 for these routes was 23 ms in their first hour.
 - **Pilot Intel.** `/v1/characters/intel` answers, for up to 250
   characters, what Capsuleers' Pilot Intel needs about their last `days`
   days (1 to 90, 90 by default): the window starts at midnight UTC `days`
@@ -599,9 +600,9 @@ family of their own: they have their own version, their own `e` mark and
 their own backfill, so adding them did not count the totals again, and a new
 `monthlyVersion` counts the archive again without touching them. The
 backfill walks the stored killmails in ID order once the value pass is done;
-on 92 days of killmails it counted 24,000 a second on a desktop, which makes
-about an hour and a quarter for the whole archive there, and more in the
-cluster. The ship types lost are the losses of `u`, so they need no key of
+on 92 days of killmails it counted 24,000 a second on a desktop. In the
+cluster, on 1 December 2026, the 96.5 million killmails of the archive took
+1 hour 9 minutes on one replica and 1 hour 28 minutes on the other. The ship types lost are the losses of `u`, so they need no key of
 their own. The groups are read from eve-sde-server at start and once a day
 (`types`, `typeID` and `groupID` only), apart from the value loop, so the
 endpoint works with `VALUES` off.
@@ -731,7 +732,7 @@ in November 2026:
 | statistics | at most about 4 GB |
 | prices of the item lines | about 7 to 9 GB, estimated |
 | Pilot Intel, the 92 days kept | about 76 MB |
-| monthly statistics | about 0.5 GB for the months, at most 1.4 GB for the types killed |
+| monthly statistics | about 1.3 to 1.4 GB, measured |
 
 The index was measured on two days (10 June 2025 and 18 November 2026,
 28,000 killmails): 4 to 6 characters a killmail, 50 bytes a killmail for
@@ -773,7 +774,9 @@ The monthly statistics were measured on the same 92 days: the months take
 the months grow with the archive: about 0.5 GB for 96.5 million killmails.
 The types killed are an upper bound at 1.4 GB: like the ships of `u`, the same
 entity kills the same types again, so over a longer period they take less
-for each killmail.
+for each killmail. In production the database grew by 1.39 GiB on one
+replica and 1.28 GiB on the other between the start of the backfill and its
+end (1 December 2026), with compactions still running: inside the estimate.
 
 The same killmails measured in other shapes, for comparison:
 
