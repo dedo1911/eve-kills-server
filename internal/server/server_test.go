@@ -205,7 +205,7 @@ func TestMetaAndIndex(t *testing.T) {
 		t.Fatalf("meta: %s", body)
 	}
 	resp, body := get(t, ts.URL+"/")
-	if resp.StatusCode != 200 || !strings.Contains(body, "4 stored") {
+	if resp.StatusCode != 200 || !strings.Contains(body, "4 stored") || !strings.Contains(body, "GET  /wanderer ") {
 		t.Fatalf("index: %d %s", resp.StatusCode, body)
 	}
 	if resp, _ := get(t, ts.URL+"/nope"); resp.StatusCode != 404 {

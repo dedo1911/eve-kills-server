@@ -71,6 +71,8 @@ GET  /v1/days/{YYYYMMDD}                 JSON Lines: every killmail of a UTC day
 GET  /v1/feed?after=SEQ&limit=&wait=30s  JSON Lines: the live feed as stored here
 GET  /ephemeral/sequence.json            R2Z2-compatible: the newest sequence stored
 GET  /ephemeral/{seq}.json               R2Z2-compatible: one file of the feed
+GET  /wanderer                           the wanderer-kills API and its help page (public route only;
+                                         in the cluster, port 4004)
 GET  /v1/characters/{id}/killmails       JSON Lines: a character's kills and losses, newest first
 GET  /v1/characters/{id}/stats           how many kills and losses
 GET  /v1/characters/stats?ids=1,2,3      the same for up to 100 characters, each and in total

@@ -67,6 +67,9 @@ GET  /healthz                         ok while the server runs
 GET  /ephemeral/sequence.json         R2Z2-compatible: the newest sequence stored
 GET  /ephemeral/{seq}.json            R2Z2-compatible: one file of the feed, as R2Z2 serves it,
                                       so an R2Z2 client moves over by changing its base URL
+GET  /wanderer                        the wanderer-kills API, for Wanderer, wanderer-notifier and
+                                      SSE clients: open it for how to set them up (in the
+                                      cluster it is port 4004, without /wanderer)
 
 prices=true on /v1/killmails/{id}, batch, /v1/killmails, search, /v1/days/{day},
 /v1/feed and the /killmails lists adds "prices": {"<typeID>": isk, ...} to zkb:
