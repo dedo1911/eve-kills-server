@@ -249,8 +249,14 @@ killmail zKillboard reprocesses changes.
 
 On a second port, `COMPAT_ADDR` (`:4004`, the port wanderer-kills used),
 the server answers like wanderer-kills 1.6.2 did, so its clients moved over
-by changing a URL. The port is in the Service but not in the public route.
-The code is in [internal/wk](internal/wk).
+by changing a URL. The code is in [internal/wk](internal/wk). In the
+cluster it is the Service's port 4004; from outside it is under
+`https://eve-kills.dedo1911.xyz/wanderer`, where the Gateway strips the
+prefix before passing the request on. Wanderer and zkillbot append
+`/socket/websocket` and `/api/v1/...` to the base URL they are given, so
+`wss://eve-kills.dedo1911.xyz/wanderer` and
+`https://eve-kills.dedo1911.xyz/wanderer` work as base URLs. Like the rest
+of the API, it has no authentication.
 
 ```
 GET /api/v1/kills/stream         SSE: every killmail of the live feed (zkillbot, capsuleers-killfeed)

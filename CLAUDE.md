@@ -15,7 +15,8 @@ changing a URL. It runs on the `ore` cluster, namespace `dedo1911`, as a
 StatefulSet of two replicas, each with its own volume and its own reading
 of R2Z2. Public at `https://eve-kills.dedo1911.xyz`, in the cluster at
 `http://eve-kills-server.dedo1911.svc.cluster.local:8080`, with the
-wanderer-kills-compatible API on port 4004 (Service only, not public).
+wanderer-kills-compatible API on port 4004 in the cluster and under
+`https://eve-kills.dedo1911.xyz/wanderer` from outside.
 
 ## Commands
 
