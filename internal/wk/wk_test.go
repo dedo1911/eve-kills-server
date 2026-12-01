@@ -430,3 +430,58 @@ func TestPhoenixV1(t *testing.T) {
 		t.Fatalf("unknown topic %v", m)
 	}
 }
+
+func TestHelpPage(t *testing.T) {
+	ts, _, _ := setup(t)
+	get := func(path string, header map[string]string, host string) (int, string, string) {
+		t.Helper()
+		req, _ := http.NewRequest("GET", ts.URL+path, nil)
+		for k, v := range header {
+			req.Header.Set(k, v)
+		}
+		if host != "" {
+			req.Host = host
+		}
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		return resp.StatusCode, resp.Header.Get("Content-Type"), string(b)
+	}
+
+	// Straight to the port: the URLs are the port's.
+	code, ctype, body := get("/", nil, "")
+	direct := strings.TrimPrefix(ts.URL, "http://")
+	if code != 200 || !strings.HasPrefix(ctype, "text/html") ||
+		!strings.Contains(body, "WANDERER_KILLS_BASE_URL=<span class=\"ws\">ws://"+direct+"</span>") {
+		t.Fatalf("direct: %d %s\n%s", code, ctype, body)
+	}
+
+	// Through the Gateway, which strips /wanderer.
+	_, _, body = get("/", map[string]string{
+		"X-Forwarded-Proto":     "https",
+		"X-Envoy-Original-Path": "/wanderer/",
+	}, "kills.example")
+	for _, want := range []string{
+		`WANDERER_KILLS_BASE_URL=<span class="ws">wss://kills.example/wanderer</span>`,
+		`WANDERER_KILLS_URL=<span class="base">https://kills.example/wanderer</span>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("gateway: no %s in\n%s", want, body)
+		}
+	}
+
+	// A header can't inject markup.
+	_, _, body = get("/", map[string]string{"X-Envoy-Original-Path": "/<script>x</script>"}, "")
+	if strings.Contains(body, "<script>x") {
+		t.Fatal("header not escaped")
+	}
+
+	// Every other unknown path keeps wanderer-kills' 404.
+	code, ctype, body = get("/nope", nil, "")
+	if code != 404 || !strings.HasPrefix(ctype, "application/json") || !strings.Contains(body, `"NOT_FOUND"`) {
+		t.Fatalf("unknown path: %d %s %s", code, ctype, body)
+	}
+}

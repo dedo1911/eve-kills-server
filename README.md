@@ -256,9 +256,14 @@ prefix before passing the request on. Wanderer and zkillbot append
 `/socket/websocket` and `/api/v1/...` to the base URL they are given, so
 `wss://eve-kills.dedo1911.xyz/wanderer` and
 `https://eve-kills.dedo1911.xyz/wanderer` work as base URLs. Like the rest
-of the API, it has no authentication.
+of the API, it has no authentication. The root, the public `/wanderer`, is
+a page in English on how to point Wanderer, wanderer-notifier or an SSE
+client at the API, with the URLs as the visitor reached it
+([help.html](internal/wk/help.html)). Every other unknown path answers
+wanderer-kills' JSON 404.
 
 ```
+GET /                            help page (HTML)
 GET /api/v1/kills/stream         SSE: every killmail of the live feed (zkillbot, capsuleers-killfeed)
 GET /api/v1/killmail/{id}        {"data": killmail, "timestamp": ...}, 404 if unknown (capsuleers' gap recovery)
 GET /socket/websocket?vsn=       Phoenix Channels, topic killmails:lobby (Wanderer vsn=2.0.0, wanderer-notifier vsn=1.0.0)

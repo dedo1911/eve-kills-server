@@ -1,0 +1,80 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>wanderer-kills API</title>
+<style>
+:root {
+  --bg: #fbfbfa; --fg: #1d1d1b; --muted: #5e5e5a; --code-bg: #f0efeb;
+  --border: #dcdad3; --accent: #8a5a00;
+  color-scheme: light dark;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #151514; --fg: #e8e6e1; --muted: #a3a19a; --code-bg: #22211f;
+    --border: #33322e; --accent: #e0a64a;
+  }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 16px/1.6 system-ui, -apple-system, "Segoe UI", sans-serif; }
+main { max-width: 44rem; margin: 0 auto; padding: 3rem 1rem 4rem; }
+h1 { font-size: 1.75rem; line-height: 1.25; margin: 0 0 .75rem; }
+h2 { font-size: 1.15rem; margin: 2.5rem 0 .5rem; }
+p { margin: .75rem 0; }
+.lede { font-size: 1.1rem; color: var(--muted); }
+code, pre { font: .875rem/1.5 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+code { background: var(--code-bg); padding: .1em .3em; border-radius: 3px; overflow-wrap: anywhere; }
+pre { background: var(--code-bg); border: 1px solid var(--border); border-radius: 6px; padding: .75rem 1rem; overflow-x: auto; }
+pre code { background: none; padding: 0; overflow-wrap: normal; }
+table { border-collapse: collapse; width: 100%; font-size: .9rem; }
+td { border-top: 1px solid var(--border); padding: .6rem .75rem .6rem 0; vertical-align: top; }
+td:first-child { width: 40%; }
+footer { margin-top: 3rem; padding-top: 1rem; border-top: 1px solid var(--border); color: var(--muted); font-size: .875rem; }
+</style>
+</head>
+<body>
+<main>
+<h1>Killmails for your Wanderer server</h1>
+<p class="lede">This address speaks the API of wanderer-kills 1.6.2. Point your Wanderer server at it and you get killmails on your maps without running wanderer-kills yourself.</p>
+<p>It carries every killmail zKillboard publishes through R2Z2, usually a few seconds after it shows up on zKillboard. The archive goes back to December 2007, so a lookup by ID finds old killmails too. There is no key and nothing to sign up for.</p>
+
+<h2>Wanderer</h2>
+<p>Set these two variables on the Wanderer container and restart it:</p>
+<pre><code>WANDERER_KILLS_SERVICE_ENABLED=true
+WANDERER_KILLS_BASE_URL=<span class="ws">{{.WS}}</span></code></pre>
+<p>Wanderer opens a WebSocket at <code><span class="ws">{{.WS}}</span>/socket/websocket</code> and subscribes to the systems on your maps. On joining it gets up to 5 killmails per system from the last 24 hours, then each new killmail in those systems as it arrives.</p>
+
+<h2>wanderer-notifier</h2>
+<pre><code>WEBSOCKET_URL=<span class="ws">{{.WS}}</span>
+WANDERER_KILLS_URL=<span class="base">{{.Base}}</span></code></pre>
+<p>Kill notifications come over the WebSocket. Only the endpoints listed below exist; the other HTTP routes of wanderer-kills answer 404.</p>
+
+<h2>Server-sent events</h2>
+<p>For a plain stream of killmails, with no WebSocket library:</p>
+<pre><code>curl -N '<span class="base">{{.Base}}</span>/api/v1/kills/stream?system_ids=30000142,30002187'</code></pre>
+<p>Each killmail is one <code>data:</code> line of JSON. Without <code>system_ids</code> the stream carries every killmail; with it, the killmails of up to 100 systems. After 10 seconds without killmails a <code>: ping</code> comment goes out. Killmails published while you were disconnected are not sent again when you reconnect.</p>
+
+<h2>Endpoints</h2>
+<p>Paths are relative to <code><span class="base">{{.Base}}</span></code>.</p>
+<table>
+<tr><td><code>GET /socket/websocket?vsn=2.0.0</code></td><td>Phoenix Channels (<code>vsn</code> 2.0.0 or 1.0.0), topic <code>killmails:lobby</code>. Join with <code>{"systems": [...], "character_ids": [...]}</code>, up to 10,000 systems and 50,000 characters.</td></tr>
+<tr><td><code>GET /api/v1/kills/stream</code></td><td>Server-sent events, every killmail or those of <code>system_ids</code>.</td></tr>
+<tr><td><code>GET /api/v1/killmail/{id}</code></td><td>One killmail as <code>{"data": ..., "timestamp": ...}</code>, or 404.</td></tr>
+<tr><td><code>GET /health</code></td><td><code>{"status": "ok", ...}</code></td></tr>
+</table>
+<p>Killmails have the shape wanderer-kills sent: <code>kill_time</code> and <code>system_id</code>, character, corporation and ship names for the victim and the attackers, and zKillboard's values under <code>zkb</code>. Items are left out.</p>
+
+<footer>Served by eve-kills-server, best effort, with no uptime guarantee.</footer>
+</main>
+<script>
+// The URLs above as this browser reached the page.
+(function () {
+  var base = location.origin + location.pathname.replace(/\/+$/, "");
+  var ws = base.replace(/^http/, "ws");
+  document.querySelectorAll(".base").forEach(function (e) { e.textContent = base; });
+  document.querySelectorAll(".ws").forEach(function (e) { e.textContent = ws; });
+})();
+</script>
+</body>
+</html>
