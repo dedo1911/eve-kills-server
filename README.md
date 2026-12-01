@@ -81,6 +81,8 @@ GET  /v1/characters/{id}/stats/alltime   all-time statistics, in eve-kill's shap
 GET  /v1/characters/stats/alltime?ids=   the same for up to 100 characters, without the lists
 POST /v1/characters/stats/alltime        same, body {"ids": [...]}
 GET  /v1/characters/{id}/stats/history   kills and losses by group of the victim's ship, and per month
+GET  /v1/{characters,corporations,alliances,systems,constellations,regions,ships}/{id}/activity?days=90
+                                         kills per UTC hour and weekday over the last days (1 to 90), losses, ISK, daily totals
 GET  /v1/characters/intel?ids=1,2,3      Pilot Intel of up to 250 characters over the last 90 days
 POST /v1/characters/intel                same, body {"ids": [...], "days": 30}
 GET  /healthz                            ok while the server runs
@@ -204,6 +206,30 @@ The eight `/v1/characters/` routes before `/intel` also answer under
   the groups are loaded. On the whole archive Goonswarm (199 months, 113
   groups, 41 KB) answers in 60 to 140 ms from outside the cluster, and the
   server's p95 for these routes was 23 ms in their first hour.
+- **Activity.** `/v1/{characters,corporations,alliances,systems,constellations,
+  regions,ships}/{id}/activity?days=90` answers the heatmap Capsuleers draws:
+  the kills per UTC hour and weekday over the last `days` days (1 to 90, 90
+  by default). The window starts at midnight UTC `days` days ago and runs to
+  now, as Pilot Intel's does; `from` is its first day. `grid` is seven rows,
+  Monday first (row 0), of 24 columns, the UTC hour, with kills only;
+  `kills`, `losses`, `isk_destroyed` and `isk_lost` are sums over the window;
+  `daily` lists the days with data, newest first, with `date`, `kills` and
+  `losses`; `last_24h` is the kills in the hour buckets of the last 24
+  hours, the current hour included, so it covers between 23 and 24 hours
+  (the buckets are whole hours). A character, corporation or alliance counts
+  a killmail once, a kill when it is among the attackers and a loss when it
+  is the victim, with the membership on the killmail, as the totals do. A
+  solar system counts every killmail in it as a kill and no loss. A ship
+  type counts a kill when any attacker flew it (once per killmail) and a
+  loss when it is the victim's ship. Nothing filters out padding. A
+  constellation or a region is the sum of its solar systems, which the
+  server reads from the SDE at read time (`mapSolarSystems`, loaded at start
+  and once a day, like the ship groups): it answers 503 until they are
+  loaded. `complete` is false until the activity backfill is done. An ID
+  with no killmail in the window is a 200 with zeros; a bad ID or a `days`
+  outside 1 to 90 is a 400. The requests are `route` `characters_activity`,
+  `corporations_activity`, `alliances_activity`, `systems_activity`,
+  `constellations_activity`, `regions_activity` and `ships_activity`.
 - **Pilot Intel.** `/v1/characters/intel` answers, for up to 250
   characters, what Capsuleers' Pilot Intel needs about their last `days`
   days (1 to 90, 90 by default): the window starts at midnight UTC `days`
@@ -607,6 +633,27 @@ their own. The groups are read from eve-sde-server at start and once a day
 (`types`, `typeID` and `groupID` only), apart from the value loop, so the
 endpoint works with `VALUES` off.
 
+**Activity heatmap** ([internal/stats/activity.go](internal/stats/activity.go),
+[internal/store/activity.go](internal/store/activity.go),
+[internal/ingest/activityfill.go](internal/ingest/activityfill.go)). The
+kills per UTC hour of each character, corporation, alliance, solar system and
+ship type are one key per entity and day (`H`), holding the 24 hourly kill
+counts, the losses and the ISK destroyed and lost, summed with merge
+operands in the batch that stores the killmail. A killmail stored again
+(the value pass, a live copy of an archived one) takes its old contribution
+back and adds the new one, so the ISK follows and nothing counts twice; its
+hour and day, which do not change, give the same keys. The day comes first
+in the key, as in `r`, so the expiry is one range. Only the last 92 days are
+kept, like Pilot Intel's, and a killmail of an older day writes nothing, so
+the archive's 96 million killmails cost the writers only a read of their
+time. The backfill walks the day index over the days kept, in day and ID
+order, with a `G` mark playing the part of Pilot Intel's `z`, and does not
+wait for the value pass. After midnight UTC the expiry drops the day that
+fell out. Constellations and regions are not stored: they are the sum of
+their systems at read time, so a region of 120 systems is 120 keys a day.
+`activityVersion` has its own version, cheap like `intelVersion`: bump it
+and the next start counts the 92 days again. It touches no other version.
+
 ### First start
 
 On an empty database the live feed starts at the head (`LIVE_START=latest`)
@@ -692,6 +739,11 @@ b <kind:1> <entity:4> <month:4>    one month (yyyymm): kills, points, ISK destro
 f <kind:1> <entity:4> <type:4>     killmails on which the entity killed a victim of this type
 e <id:8>            killmail counted in the monthly statistics ahead of their backfill, empty value
 m monthly           monthly statistics version, done flag and backfill position
+H <day:4> <kind:1> <entity:4>      activity heatmap, kept 92 days: kills of each UTC hour (24),
+                                   losses, ISK destroyed and lost; kind is character, corporation,
+                                   alliance, solar system (4) or ship type (5)
+G <id:8>            killmail counted in the activity ahead of its backfill, empty value
+m activity          activity version, done flag and backfill position (day and ID)
 ```
 
 The merge operator sums the values element by element. Pebble records the
@@ -733,6 +785,7 @@ in November 2026:
 | prices of the item lines | about 7 to 9 GB, estimated |
 | Pilot Intel, the 92 days kept | about 76 MB |
 | monthly statistics | about 1.3 to 1.4 GB, measured |
+| activity heatmap, the 92 days kept | about 90 MB, synthetic estimate |
 
 The index was measured on two days (10 June 2025 and 18 November 2026,
 28,000 killmails): 4 to 6 characters a killmail, 50 bytes a killmail for
@@ -777,6 +830,18 @@ entity kills the same types again, so over a longer period they take less
 for each killmail. In production the database grew by 1.39 GiB on one
 replica and 1.28 GiB on the other between the start of the backfill and its
 end (1 December 2026), with compactions still running: inside the estimate.
+
+The activity heatmap has not been measured in production yet. On a
+synthetic load (1,473,307 killmails spread over 92 days, an attacker count
+averaging 6 and Zipf-distributed characters, corporations, systems and ships,
+so the figures say how it scales, not what the data will be) after a full
+compaction: 4.95 million keys, 210 MB of keys and values, **89 MB on disk, 60
+bytes a killmail**, 25.8 operands written for each. Writing the 1.47 million
+killmails took 87 seconds (16,900 a second, merge and decode included, on a
+desktop). Reading 90 days of one entity is 90 point reads: 0.2 to 1.2 ms
+for a character or an alliance, and about 18 ms for a region of 120 systems,
+10,800 reads, with the cache warm and 17 to 36 ms the first time. The real
+numbers are to be put here once measured on a replica.
 
 The same killmails measured in other shapes, for comparison:
 
@@ -917,6 +982,13 @@ On `ADMIN_ADDR`, `/metrics`:
   `evekills_monthly_backfill_target_killmail_id`, `evekills_monthly_backfill_killmails_total`:
   the backfill of the monthly statistics; their requests are `route` ending in
   `_history` (`characters_history`, `corporations_history`, `alliances_history`)
+- `evekills_activity_complete`, `evekills_activity_backfill_after_killmail_id`,
+  `evekills_activity_backfill_day_timestamp_seconds`, `evekills_activity_backfill_target_killmails`,
+  `evekills_activity_backfill_killmails_total`: the backfill of the activity heatmap;
+  `evekills_activity_stored_killmails_total` counts the killmails counted as they are
+  stored; `evekills_activity_expired_keys_total`, `evekills_activity_expiry_seconds`
+  and `evekills_activity_expiry_timestamp_seconds`: the daily expiry. Its requests are
+  `route` ending in `_activity` in the request metrics.
 - `evekills_compat_connections{kind=sse|v1|v2}`, `evekills_compat_killmails_sent_total{kind}`,
   `evekills_compat_preloads_total`, `evekills_compat_dropped_subscribers_total`,
   `evekills_compat_frames_total{event}`, `evekills_compat_killmail_lookups_total{result}`

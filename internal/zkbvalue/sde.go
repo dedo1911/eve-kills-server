@@ -171,3 +171,39 @@ func LoadTypeGroups(ctx context.Context, client *http.Client, baseURL, userAgent
 	}
 	return out, nil
 }
+
+// Geography is what the activity heatmap needs to sum solar systems into
+// constellations and regions: the systems of each.
+type Geography struct {
+	Constellations map[int32][]int32
+	Regions        map[int32][]int32
+}
+
+// LoadGeography reads every solar system's constellation and region from
+// eve-sde-server (mapSolarSystems, three fields).
+func LoadGeography(ctx context.Context, client *http.Client, baseURL, userAgent string) (*Geography, error) {
+	base := strings.TrimRight(baseURL, "/")
+	g := &Geography{Constellations: map[int32][]int32{}, Regions: map[int32][]int32{}}
+	n := 0
+	err := lines(ctx, client, base+"/v1/tables/mapSolarSystems?fields=solarSystemID,constellationID,regionID", userAgent, func(b []byte) error {
+		var s struct {
+			System        int32 `json:"solarSystemID"`
+			Constellation int32 `json:"constellationID"`
+			Region        int32 `json:"regionID"`
+		}
+		if err := json.Unmarshal(b, &s); err != nil {
+			return err
+		}
+		g.Constellations[s.Constellation] = append(g.Constellations[s.Constellation], s.System)
+		g.Regions[s.Region] = append(g.Regions[s.Region], s.System)
+		n++
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if n == 0 {
+		return nil, fmt.Errorf("zkbvalue: %s has no solar systems", base)
+	}
+	return g, nil
+}

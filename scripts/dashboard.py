@@ -382,6 +382,30 @@ ts(16, 8, "History latency", "Time to answer /stats/history.",
    quantiles("evekills_request_duration_seconds", HIST), "s", overrides=QUANTILES, h=4)
 y[0] += 4
 
+# Activity heatmap: /v1/*/activity.
+row("Activity heatmap")
+ACT = 'route=~".+_activity"'
+gauge(0, 8, "Activity backfill by replica", "How far the backfill of the activity heatmap has got over the "
+      "killmails of the 92 days kept, per replica. It walks them in day order and does not wait for the value pass: a few "
+      "minutes. Killmails stored meanwhile are counted as they come.",
+      f"({m('evekills_activity_complete')} == 1) or on (pod) clamp_max({m('evekills_activity_backfill_killmails_total')}"
+      f" / on (pod) {m('evekills_activity_backfill_target_killmails')}, 1)")
+stat(8, 4, "Activity requests/s", "Requests to /v1/*/activity, every replica.",
+     f"sum({rate('evekills_requests_total', ACT)}) or vector(0)", "reqps", 2)
+stat(12, 4, "Activity errors", "Answers of /v1/*/activity with a 5xx in the time range.",
+     f"sum(increase({m('evekills_requests_total', ACT + ',code=~\"5..\"')}[$__range])) or vector(0)", "short", 0,
+     [{"color": OK, "value": None}, {"color": BAD, "value": 1}], graph="none")
+ts(16, 8, "Activity latency", "Time to answer /v1/*/activity; a region sums about 120 systems.",
+   quantiles("evekills_request_duration_seconds", ACT), "s", overrides=QUANTILES, h=4)
+y[0] += 4
+ts(0, 12, "Activity keys dropped", "Keys dropped by the daily expiry of the days that fell out of the 92 kept.",
+   [target(f"sum(increase({m('evekills_activity_expired_keys_total')}[1d]))", "keys a day")], "short", h=6)
+ts(12, 12, "Killmails counted", "Killmails counted for the activity heatmap per second: as they are stored, "
+   "and by the backfill.",
+   [target(f"sum({rate('evekills_activity_stored_killmails_total')})", "stored", "A"),
+    target(f"sum({rate('evekills_activity_backfill_killmails_total')})", "backfill", "B")], "short", stack=True, h=6)
+y[0] += 6
+
 # wanderer-kills compatibility
 row("wanderer-kills compatibility")
 stat(0, 6, "WebSocket clients", "Phoenix sockets: Wanderer (v2) and wanderer-notifier (v1).",
