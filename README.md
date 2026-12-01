@@ -259,7 +259,8 @@ prefix before passing the request on. Wanderer and zkillbot append
 of the API, it has no authentication. The root, the public `/wanderer`, is
 a page in English on how to point Wanderer, wanderer-notifier or an SSE
 client at the API, with the URLs as the visitor reached it
-([help.html](internal/wk/help.html)). Every other unknown path answers
+([help.html](internal/wk/help.html)): the HTTPRoute passes the stripped
+prefix in `X-Forwarded-Prefix`. Every other unknown path answers
 wanderer-kills' JSON 404.
 
 ```

@@ -28,10 +28,11 @@ func (s *Server) help(w http.ResponseWriter, r *http.Request) {
 }
 
 // baseURL is the address the client reached this API at, as far as the
-// request tells. Through the Gateway the scheme is in X-Forwarded-Proto
-// and, since the Gateway strips the /wanderer prefix, the path the client
-// asked for is in X-Envoy-Original-Path. The page's script corrects both
-// from the browser's location; this is for curl and the like.
+// request tells. Through the Gateway the scheme is in X-Forwarded-Proto,
+// and the /wanderer prefix the Gateway strips is in X-Forwarded-Prefix,
+// which the HTTPRoute sets (Envoy does not pass the original path on). The
+// page's script corrects both from the browser's location; this is for
+// curl and the like.
 func baseURL(r *http.Request) string {
 	scheme := "http"
 	if r.TLS != nil {
@@ -41,8 +42,8 @@ func baseURL(r *http.Request) string {
 		scheme = p
 	}
 	prefix := ""
-	if orig := r.Header.Get("X-Envoy-Original-Path"); orig != "" {
-		if u, err := url.Parse(orig); err == nil {
+	if p := r.Header.Get("X-Forwarded-Prefix"); strings.HasPrefix(p, "/") {
+		if u, err := url.Parse(p); err == nil {
 			prefix = strings.TrimRight(u.Path, "/")
 		}
 	}

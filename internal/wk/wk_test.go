@@ -461,8 +461,8 @@ func TestHelpPage(t *testing.T) {
 
 	// Through the Gateway, which strips /wanderer.
 	_, _, body = get("/", map[string]string{
-		"X-Forwarded-Proto":     "https",
-		"X-Envoy-Original-Path": "/wanderer/",
+		"X-Forwarded-Proto":  "https",
+		"X-Forwarded-Prefix": "/wanderer/",
 	}, "kills.example")
 	for _, want := range []string{
 		`WANDERER_KILLS_BASE_URL=<span class="ws">wss://kills.example/wanderer</span>`,
@@ -474,7 +474,7 @@ func TestHelpPage(t *testing.T) {
 	}
 
 	// A header can't inject markup.
-	_, _, body = get("/", map[string]string{"X-Envoy-Original-Path": "/<script>x</script>"}, "")
+	_, _, body = get("/", map[string]string{"X-Forwarded-Prefix": "/<script>x</script>"}, "")
 	if strings.Contains(body, "<script>x") {
 		t.Fatal("header not escaped")
 	}
