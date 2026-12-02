@@ -110,6 +110,10 @@ type SearchSet struct {
 	// Accept, when set, checks what the index cannot: exact times,
 	// values, flags.
 	Accept func(rec []byte) bool
+	// MinValue and MaxValue, when set, bound zkb.totalValue, both
+	// included, as Accept must check too: a search by value reads only
+	// that part of the value index.
+	MinValue, MaxValue *float64
 }
 
 // SearchQuery is a search: the killmails matching any of the sets.

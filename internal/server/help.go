@@ -34,8 +34,10 @@ GET  /v1/killmails/search?systems=30000142&from=20261120
                                       sort=value: by zkb.totalValue, highest first, killmails
                                       without a value left out, from the last 90 days unless
                                       from is given; go on with before=X-Next-Before and
-                                      before_value=X-Next-Before-Value; X-Truncated=true when
-                                      the walk hit its cap and ranked from X-Scanned-From on
+                                      before_value=X-Next-Before-Value; read from a value
+                                      index, or walked when it cannot serve the window:
+                                      X-Truncated=true when that walk hit its cap and ranked
+                                      from X-Scanned-From on
 POST /v1/killmails/search             same, body {"systems": [...], ...}, or
                                       {"filters": [{...}, {...}]} for any of several sets
 GET  /v1/days                         per UTC day: killmails stored, history import state

@@ -23,6 +23,8 @@ type metrics struct {
 	searchDuration  *prometheus.HistogramVec
 	searchExamined  *prometheus.HistogramVec
 	searchTruncated prometheus.Counter
+	// How each search by value was answered (store.ValuePaths).
+	searchValuePath *prometheus.CounterVec
 	names           clientNames
 }
 
@@ -75,14 +77,21 @@ func newMetrics(reg prometheus.Registerer, st *store.Store) *metrics {
 			Name: "evekills_search_truncated_total",
 			Help: "Searches by value that stopped at their cap and ranked only the newest part of the window.",
 		}),
+		searchValuePath: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name: "evekills_search_value_path_total",
+			Help: "Searches by value by how they were answered: index (the value index), scan (every set small), backfill (scan: the value index does not cover the window yet), budget (scan: the index read too much).",
+		}, []string{"path"}),
 		names: clientNames{seen: map[string]bool{}},
 	}
 	for _, sort := range searchSorts {
 		m.searchDuration.WithLabelValues(sort)
 		m.searchExamined.WithLabelValues(sort)
 	}
+	for _, path := range store.ValuePaths {
+		m.searchValuePath.WithLabelValues(path)
+	}
 	reg.MustRegister(m.requests, m.duration, m.bytes, m.inFlight, m.clients, m.killmails, m.batchIDs,
-		m.searchDuration, m.searchExamined, m.searchTruncated)
+		m.searchDuration, m.searchExamined, m.searchTruncated, m.searchValuePath)
 	if st != nil {
 		reg.MustRegister(&storeCollector{st: st})
 	}
@@ -104,6 +113,11 @@ func (m *metrics) searched(sort string, d time.Duration, examined int, truncated
 	if truncated {
 		m.searchTruncated.Inc()
 	}
+}
+
+// searchedByValue records how a search by value was answered.
+func (m *metrics) searchedByValue(path string) {
+	m.searchValuePath.WithLabelValues(path).Inc()
 }
 
 // maxClients caps the client label: past it, new names count as "other".

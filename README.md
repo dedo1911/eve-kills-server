@@ -184,24 +184,62 @@ The eight `/v1/characters/` routes before `/intel` also answer under
   `before_value`, always both. They are a place in the order by value, so
   the same killmail need not be stored to page past it.
 
-  No index holds the killmails by value, and none was added: the value is
-  only in the record, and the value pass would have to rewrite index
-  entries it now leaves alone. So every page walks the whole window of its
-  sets as the newest-first search does, reads the record of every killmail
-  the indexes select, and keeps the best `limit` + 1 in a heap: the memory
-  follows the page, the time follows the window. The walk reads at most
-  1,000,000 index entries and records, about 500,000 killmails. Past that
-  `X-Truncated` is `true` and the ranking covers only the newest part of
-  the window, the killmails from the day in `X-Scanned-From` (`YYYYMMDD`,
-  that day partly) on; a client shows that date or narrows the search.
-  `X-Truncated` is `false` otherwise, and absent from the newest-first
-  order. `evekills_search_duration_seconds{sort}`,
-  `evekills_search_examined{sort}` and `evekills_search_truncated_total`
-  follow both orders apart (Metrics).
+  A page is read from the value index (see Storage), which lists each
+  day's killmails highest value first under every solar system and ship
+  type and under the day itself. A set is driven by its smallest list of
+  systems or ships, or by every killmail of the day when it has neither:
+  the page reads the head of every day of the window that has an entry
+  and merges them, about `limit` + days entries, and checks each candidate
+  for the set's other lists (looked up in the participant and search
+  indexes, a point read each, or read from the record when a list has more
+  than 16 keys or an index is still being rebuilt) and for the record
+  filters. `min_value` and `max_value` bound where each day is read. A set
+  whose smallest list is small next to its driver, a character with a few
+  thousand killmails among every killmail of 90 days, is faster read from
+  its own index: such a set is walked as below and merged with the others.
+  The choice counts the lists on the indexes alone, up to what it needs:
+  a set is walked when c² < 2 (`limit` + 1) d, c being its smallest list
+  and d its driver.
 
-  Measured on a desktop, on a synthetic database of 90 days at the real
-  volume (1,454,850 killmails, 16,165 a day, where the public instance had
-  1,454,846 over the 90 days to 1 December 2026), with 1 to 300 attackers
+  The walk is the fallback too: while the value index backfill has not
+  reached a window (see "First start"), and when a page through the index
+  has read 100,000 entries and records without filling up, which happens
+  when the driver is much bigger than what the set selects. It walks the
+  whole window of its sets as the newest-first search does, reads the
+  record of every killmail the indexes select, and keeps the best `limit`
+  + 1 in a heap: the memory follows the page, the time follows the window.
+  It reads at most 1,000,000 index entries and records, about 500,000
+  killmails. Past that `X-Truncated` is `true` and the ranking covers only
+  the newest part of the window, the killmails from the day in
+  `X-Scanned-From` (`YYYYMMDD`, that day partly) on; a client shows that
+  date or narrows the search. `X-Truncated` is `false` otherwise, always
+  through the index, and absent from the newest-first order. Both ways give
+  the same order, so a cursor from one pages on with the other.
+  `evekills_search_duration_seconds{sort}`,
+  `evekills_search_examined{sort}` and `evekills_search_truncated_total`
+  follow both orders apart, and `evekills_search_value_path_total{path}`
+  how each search by value was answered (Metrics).
+
+  Measured on a desktop, on a synthetic database of 30 days at the real
+  daily volume (484,950 killmails, built like the 90 days below) with every
+  index complete, warm, a page of 100: through the value index 0.7 ms for
+  every killmail of 7 days or of the 30 days (the walk: 0.7 s and 3.0 s),
+  1 to 2 ms for the biggest system or ship type (1.0 and 1.4 s), 4 ms for
+  a region of 90 systems (1.4 s), 3 to 4 ms for an alliance with 308,000
+  killmails, its kills alone included (1.7 s), 33 ms for a smaller
+  alliance (0.33 s) and for a character with 33,000 killmails (0.37 s), 6
+  ms for a system and an alliance together (0.57 s); the next page costs
+  the same. A page of 1,000 took 20 ms for every killmail and 36 ms for the
+  big alliance. A character with a few hundred killmails is walked, 2 ms,
+  as is the 33,000-killmail character for a page of 1,000 (0.37 s), where
+  the index would read 0.65 s and give up. The backfill walked the 484,950
+  killmails in 16 s, 30,000 a second: about a minute for 90 days and an
+  hour for the whole archive, in the same order as the other backfills.
+
+  The walk, measured before the value index on a synthetic database of 90
+  days at the real volume (1,454,850 killmails, 16,165 a day, where the
+  public instance had 1,454,846 over the 90 days to 1 December 2026), with
+  1 to 300 attackers
   and 4 to 19 item lines a killmail and Zipf-distributed characters,
   corporations, alliances, systems and ships, 1.1 GB compacted with every
   index, and the default 256 MiB cache: the cost is about 5 µs a killmail
@@ -223,11 +261,13 @@ The eight `/v1/characters/` routes before `/intel` also answer under
   say how the walk scales, not what production will measure.
 
   An explicit `from` is not bounded, so that an entity's most expensive
-  killmails of all time can be asked. For a big entity over years the cap
-  then means up to 500,000 records spread over the whole archive, each
-  nearly a block of its own: at the sparse rate above, 10 to 20 seconds of
-  CPU for one page with the files in memory, and more when they have to be
-  read from the volume. That case is an extrapolation, not measured.
+  killmails of all time can be asked. Through the value index a window of
+  years costs a seek for each day with an entry, about 7,000 over the
+  whole archive. When it walks, a big entity over years means up to
+  500,000 records spread over the whole archive, each nearly a block of
+  its own: at the sparse rate above, 10 to 20 seconds of CPU for one page
+  with the files in memory, and more when they have to be read from the
+  volume. Both cases are extrapolations, not measured.
 - **All-time statistics.** `/stats/alltime` answers like eve-kill's
   `/characters/{id}/stats?type=alltime` (and `/corporations/{id}/stats/alltime`,
   `/alliances/{id}/stats/alltime`), so a client of eve-kill switches by
@@ -1059,8 +1099,13 @@ On `ADMIN_ADDR`, `/metrics`:
 - `evekills_search_duration_seconds{sort=newest|value}` and
   `evekills_search_examined{sort}` (index entries and records read) for the
   searches that got past the checks, and `evekills_search_truncated_total`, the
-  searches by value stopped at their cap; the dashboard's Search row shows the
-  latency by order and the share truncated
+  searches by value stopped at their cap, and
+  `evekills_search_value_path_total{path=index|scan|backfill|budget}`, how each
+  search by value was answered: the value index, the walk of small sets, or the
+  walk as a fallback while the value index backfill has not reached the window
+  or when the index read too much; the dashboard's Search row shows the
+  latency by order, the share truncated, the share of fallbacks and the value
+  index backfill
 - `evekills_r2z2_requests_total{kind,code}` and `evekills_r2z2_request_duration_seconds{kind}`,
   kind being `sequence`, `ephemeral`, `totals`, `hashes` or `raw`;
   `evekills_r2z2_blocked` is 1 while a 403 or 429 holds every request

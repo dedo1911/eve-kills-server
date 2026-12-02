@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 
 	"github.com/dedo1911/eve-kills-server/internal/killmail"
 	"github.com/dedo1911/eve-kills-server/internal/store"
@@ -376,11 +377,17 @@ func TestSearchByValue(t *testing.T) {
 		}
 	}
 
-	// Pages of one and two, ties across them, by GET and POST.
+	// Pages of one and two, ties across them, by GET and POST. Small
+	// pages over these seven killmails are read from the value index, a
+	// page of 100 by the scan: the same answer and headers.
+	indexed := pathCount(t, srv, store.PathIndex)
 	for _, limit := range []string{"1", "2", "3"} {
 		if got, n := valuePages(t, ts.URL+"/v1/killmails/search?systems=142,187&sort=value&limit="+limit, ""); got != "103 101 107 105 102 100 104" || n < 3 {
 			t.Errorf("limit %s: %q in %d pages", limit, got, n)
 		}
+	}
+	if pathCount(t, srv, store.PathIndex) == indexed {
+		t.Error("no page read from the value index")
 	}
 	// Two sets: 103 and 100 match both and come once.
 	got, _ := valuePages(t, ts.URL+"/v1/killmails/search", `{"filters":[{"systems":[142]},{"characters":[1]}],"sort":"value","limit":2}`)
@@ -463,7 +470,7 @@ func TestReadZKB(t *testing.T) {
 		{`{"zkb":{"totalValue":8},"killmail_id":1}`, 8, true},
 		{`{"note":"\"zkb\":{\"x\":1}}","zkb":{"totalValue":9}}`, 9, true},
 	} {
-		v, ok := totalValue([]byte(c.rec))
+		v, ok := store.RecordValue([]byte(c.rec))
 		if v != c.value || ok != c.has {
 			t.Errorf("%s: %v %v", c.rec, v, ok)
 		}
@@ -507,6 +514,17 @@ func TestSearchMetrics(t *testing.T) {
 	if count("newest") != 0 || count("value") != 0 || truncated() != 0 {
 		t.Fatal("not zero at start")
 	}
+	for _, path := range store.ValuePaths {
+		if pathCount(t, srv, path) != 0 {
+			t.Fatalf("path %s not zero at start", path)
+		}
+	}
+	fams, _ := reg.Gather()
+	for _, f := range fams {
+		if f.GetName() == "evekills_search_value_path_total" && len(f.GetMetric()) != len(store.ValuePaths) {
+			t.Fatalf("paths at start: %d series", len(f.GetMetric()))
+		}
+	}
 	srv.metrics.searched("value", time.Second, 1000, true)
 	srv.metrics.searched("newest", time.Millisecond, 10, false)
 	if count("newest") != 1 || count("value") != 1 || truncated() != 1 {
@@ -523,6 +541,16 @@ func TestSearchMetrics(t *testing.T) {
 	if got := testutilCount(t, vsrv); got != before+2 {
 		t.Fatalf("searches recorded: %d, want %d", got, before+2)
 	}
+}
+
+// pathCount reads evekills_search_value_path_total for one path.
+func pathCount(t *testing.T, s *Server, path string) float64 {
+	t.Helper()
+	var m dto.Metric
+	if err := s.metrics.searchValuePath.WithLabelValues(path).Write(&m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetCounter().GetValue()
 }
 
 // testutilCount sums the searches recorded under both orders.
