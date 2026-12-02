@@ -195,7 +195,9 @@ The eight `/v1/characters/` routes before `/intel` also answer under
   the window, the killmails from the day in `X-Scanned-From` (`YYYYMMDD`,
   that day partly) on; a client shows that date or narrows the search.
   `X-Truncated` is `false` otherwise, and absent from the newest-first
-  order.
+  order. `evekills_search_duration_seconds{sort}`,
+  `evekills_search_examined{sort}` and `evekills_search_truncated_total`
+  follow both orders apart (Metrics).
 
   Measured on a desktop, on a synthetic database of 90 days at the real
   volume (1,454,850 killmails, 16,165 a day, where the public instance had
@@ -995,6 +997,11 @@ On `ADMIN_ADDR`, `/metrics`:
 - `evekills_requests_total{route,code}`, `evekills_request_duration_seconds{route}`,
   `evekills_response_bytes_total{route}`, `evekills_client_requests_total{client}`
   (the product name at the start of the User-Agent), `evekills_killmails_served_total`
+- `evekills_search_duration_seconds{sort=newest|value}` and
+  `evekills_search_examined{sort}` (index entries and records read) for the
+  searches that got past the checks, and `evekills_search_truncated_total`, the
+  searches by value stopped at their cap; the dashboard's Search row shows the
+  latency by order and the share truncated
 - `evekills_r2z2_requests_total{kind,code}` and `evekills_r2z2_request_duration_seconds{kind}`,
   kind being `sequence`, `ephemeral`, `totals`, `hashes` or `raw`;
   `evekills_r2z2_blocked` is 1 while a 403 or 429 holds every request

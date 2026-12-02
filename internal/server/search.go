@@ -196,8 +196,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			" (an id is one, or two with both roles or sides)")
 		return
 	}
+	start := time.Now()
 	if byValue {
-		s.searchByValue(w, r, q, body, limit, prices)
+		s.searchByValue(w, r, q, body, limit, prices, start)
 		return
 	}
 	// The headers go before the body, so read the page first.
@@ -230,6 +231,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		out.WriteByte('\n')
 	}
 	s.metrics.killmails.Add(float64(len(rows)))
+	s.metrics.searched("newest", time.Since(start), res.Examined, false)
 }
 
 // searchByValue answers a search ordered by zkb.totalValue, highest first,
@@ -238,7 +240,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 // X-Next-Before with X-Next-Before-Value page as in the newest-first
 // search; X-Truncated says the walk stopped at its cap and ranked only the
 // killmails from X-Scanned-From on.
-func (s *Server) searchByValue(w http.ResponseWriter, r *http.Request, q store.SearchQuery, body searchBody, limit int, prices bool) {
+func (s *Server) searchByValue(w http.ResponseWriter, r *http.Request, q store.SearchQuery, body searchBody, limit int, prices bool, start time.Time) {
 	var after *store.ValueRef
 	if body.BeforeValue != nil {
 		after = &store.ValueRef{Value: *body.BeforeValue, ID: body.Before}
@@ -280,6 +282,7 @@ func (s *Server) searchByValue(w http.ResponseWriter, r *http.Request, q store.S
 		out.WriteByte('\n')
 	}
 	s.metrics.killmails.Add(float64(len(rows)))
+	s.metrics.searched("value", time.Since(start), res.Examined, res.Truncated)
 }
 
 // zkbFields are the fields of zkb a search reads. TotalValue is nil for an

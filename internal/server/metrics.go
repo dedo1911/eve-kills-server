@@ -19,8 +19,15 @@ type metrics struct {
 	clients   *prometheus.CounterVec
 	killmails prometheus.Counter
 	batchIDs  prometheus.Histogram
-	names     clientNames
+	// The search, by order: newest or value.
+	searchDuration  *prometheus.HistogramVec
+	searchExamined  *prometheus.HistogramVec
+	searchTruncated prometheus.Counter
+	names           clientNames
 }
+
+// searchSorts are the values of the sort label of the search metrics.
+var searchSorts = []string{"newest", "value"}
 
 func newMetrics(reg prometheus.Registerer, st *store.Store) *metrics {
 	m := &metrics{
@@ -54,9 +61,28 @@ func newMetrics(reg prometheus.Registerer, st *store.Store) *metrics {
 			Help:    "IDs asked for in one batch request.",
 			Buckets: prometheus.ExponentialBuckets(1, 4, 6),
 		}),
+		searchDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "evekills_search_duration_seconds",
+			Help:    "Time to answer a search that got past the checks, by order: newest or value.",
+			Buckets: []float64{.001, .0025, .005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10, 30, 60},
+		}, []string{"sort"}),
+		searchExamined: prometheus.NewHistogramVec(prometheus.HistogramOpts{
+			Name:    "evekills_search_examined",
+			Help:    "Index entries and records one search read, by order: newest or value.",
+			Buckets: prometheus.ExponentialBuckets(100, 4, 9),
+		}, []string{"sort"}),
+		searchTruncated: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_search_truncated_total",
+			Help: "Searches by value that stopped at their cap and ranked only the newest part of the window.",
+		}),
 		names: clientNames{seen: map[string]bool{}},
 	}
-	reg.MustRegister(m.requests, m.duration, m.bytes, m.inFlight, m.clients, m.killmails, m.batchIDs)
+	for _, sort := range searchSorts {
+		m.searchDuration.WithLabelValues(sort)
+		m.searchExamined.WithLabelValues(sort)
+	}
+	reg.MustRegister(m.requests, m.duration, m.bytes, m.inFlight, m.clients, m.killmails, m.batchIDs,
+		m.searchDuration, m.searchExamined, m.searchTruncated)
 	if st != nil {
 		reg.MustRegister(&storeCollector{st: st})
 	}
@@ -68,6 +94,16 @@ func (m *metrics) observe(route, userAgent string, code, bytes int, d time.Durat
 	m.duration.WithLabelValues(route).Observe(d.Seconds())
 	m.bytes.WithLabelValues(route).Add(float64(bytes))
 	m.clients.WithLabelValues(m.names.of(userAgent)).Inc()
+}
+
+// searched records one search answered: its order, its time, what it read
+// and whether it stopped at the cap.
+func (m *metrics) searched(sort string, d time.Duration, examined int, truncated bool) {
+	m.searchDuration.WithLabelValues(sort).Observe(d.Seconds())
+	m.searchExamined.WithLabelValues(sort).Observe(float64(examined))
+	if truncated {
+		m.searchTruncated.Inc()
+	}
 }
 
 // maxClients caps the client label: past it, new names count as "other".

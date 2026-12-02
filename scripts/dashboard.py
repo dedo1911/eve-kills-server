@@ -382,6 +382,37 @@ ts(16, 8, "History latency", "Time to answer /stats/history.",
    quantiles("evekills_request_duration_seconds", HIST), "s", overrides=QUANTILES, h=4)
 y[0] += 4
 
+# Search: /v1/killmails/search, newest first or by value.
+row("Search")
+VAL = 'sort="value"'
+stat(0, 4, "Searches by value/s", "Searches with sort=value answered per second, every replica. Each page "
+     "walks its whole window again.",
+     f"sum({rate('evekills_search_duration_seconds_count', VAL)}) or vector(0)", "reqps", 2)
+stat(4, 4, "Truncated by value", "Share of the searches by value in the time range that stopped at their cap "
+     "(1,000,000 index entries and records) and ranked only the newest part of the window (X-Truncated).",
+     f"(sum(increase({m('evekills_search_truncated_total')}[$__range]))"
+     f" / sum(increase({m('evekills_search_duration_seconds_count', VAL)}[$__range]))) or vector(0)",
+     "percentunit", 1,
+     [{"color": OK, "value": None}, {"color": WARN, "value": 0.1}, {"color": BAD, "value": 0.5}], graph="none")
+ts(8, 16, "Search latency by order", "Time to answer a search that got past the checks: newest first reads "
+   "at most 50,000 entries a page, by value the whole window up to its cap.",
+   [target(f"histogram_quantile({q}, sum by (le, sort) ({rate('evekills_search_duration_seconds_bucket')}))",
+           f"{{{{sort}}}} {name}", ref)
+    for (q, name, ref) in ((0.5, "p50", "A"), (0.95, "p95", "B"), (0.99, "p99", "C"))],
+   "s", h=8)
+y[0] += 4
+stat(0, 8, "Truncated searches", "Searches by value that stopped at their cap in the time range.",
+     f"sum(increase({m('evekills_search_truncated_total')}[$__range])) or vector(0)", "short", 0, graph="none")
+y[0] += 4
+ts(0, 12, "Search reads", "Index entries and records one search read, p95 by order; the cap of a search by "
+   "value is 1,000,000.",
+   [target(f"histogram_quantile(0.95, sum by (le, sort) ({rate('evekills_search_examined_bucket')}))",
+           "{{sort}} p95")], "short")
+ts(12, 12, "Searches by order", "Searches answered per second by order, every replica.",
+   [target(f"sum by (sort) ({rate('evekills_search_duration_seconds_count')})", "{{sort}}")],
+   "reqps", stack=True, overrides={"newest": BLUE, "value": ORANGE})
+y[0] += 8
+
 # Activity heatmap: /v1/*/activity.
 row("Activity heatmap")
 ACT = 'route=~".+_activity"'
