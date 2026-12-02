@@ -92,7 +92,7 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 		}),
 		livePointer: prometheus.NewGauge(prometheus.GaugeOpts{
 			Name: "evekills_live_pointer_sequence",
-			Help: "The sequence R2Z2's sequence.json gave last; it trails the newest file by up to 51.",
+			Help: "The sequence R2Z2's sequence.json gave at the live feed's start, its only read; it trailed the newest file by up to 51 then.",
 		}),
 		liveKillmails: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name: "evekills_live_killmails_total",

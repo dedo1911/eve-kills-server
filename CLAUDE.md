@@ -86,9 +86,12 @@ scripts/bands.py       internal/intel/bands.go from the SDE (task bands)
 - **R2Z2's limits are not ours to test.** All requests, from every loop, go
   through the one limiter in `internal/r2z2`; a new kind of request must
   too. `R2Z2_RATE` refuses more than 10 and `R2Z2_IDLE_WAIT` less than 6s
-  for a reason (README, "How the data gets in"). The live feed marks its
-  requests `Urgent` so the backfill and the history import yield to it;
-  keep that order.
+  for a reason (README, "How the data gets in"). `sequence.json` is read
+  once per start and never while running: zKillboard wants it read only at
+  startup, and the IP was banned while we read it after every 404. Holes at
+  the head are found by looking past the missing file (`HoleWait`), not by
+  the pointer. The live feed marks its requests `Urgent` so the backfill
+  and the history import yield to it; keep that order.
 - **Other budgets are shared too.** ESI's error budget is shared with
   vip-portal-be: `internal/names` stops at 50 errors left
   (`ErrorFloor`). zKillboard's price API runs at `ZKB_RATE`, one a second,

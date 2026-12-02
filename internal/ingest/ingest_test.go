@@ -39,11 +39,14 @@ type fakeFeed struct {
 	pointer  int64
 	requests []int64
 	onReq    func(seq int64)
+	// sequenceReads counts the reads of sequence.json.
+	sequenceReads int
 }
 
 func (f *fakeFeed) Sequence(ctx context.Context) (int64, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.sequenceReads++
 	return f.pointer, nil
 }
 
@@ -83,7 +86,7 @@ func newStore(t *testing.T, dir string) *store.Store {
 }
 
 func newLive(f Feed, s *store.Store, start string) *Live {
-	return &Live{Feed: f, Store: s, Log: quiet, Start: start, Lookback: 1000}
+	return &Live{Feed: f, Store: s, Log: quiet, Start: start, Lookback: 1000, HoleWait: time.Millisecond}
 }
 
 // runUntil runs l until cond holds, then stops it.
@@ -183,6 +186,7 @@ func TestLiveWaitsAtHead(t *testing.T) {
 	defer s.Close()
 	l := newLive(f, s, "latest")
 	l.IdleWait = time.Millisecond
+	l.HoleWait = time.Hour // no look past the head for a hole
 	var mu sync.Mutex
 	asked6 := 0
 	f.onReq = func(seq int64) {
@@ -198,6 +202,108 @@ func TestLiveWaitsAtHead(t *testing.T) {
 	runUntil(t, l, func() bool { mu.Lock(); defer mu.Unlock(); return asked6 >= 5 })
 	if got := cursor(t, s); got != 6 {
 		t.Fatalf("cursor %d, want 6", got)
+	}
+}
+
+// sequence.json is read once per start, on the first 404, however long
+// the loop then waits at the head: zKillboard wants it read only at
+// startup.
+func TestLiveReadsSequenceOnce(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	f.add(5, 1)
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	l := newLive(f, s, "5")
+	l.IdleWait = time.Millisecond
+	l.HoleWait = 5 * time.Millisecond
+	var mu sync.Mutex
+	asked := map[int64]int{}
+	f.onReq = func(seq int64) {
+		mu.Lock()
+		defer mu.Unlock()
+		asked[seq]++
+	}
+	runUntil(t, l, func() bool { mu.Lock(); defer mu.Unlock(); return asked[6] >= 100 })
+	f.mu.Lock()
+	reads := f.sequenceReads
+	f.mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("%d reads of sequence.json over 100 404s at the head, want 1", reads)
+	}
+	mu.Lock()
+	probes := asked[7]
+	mu.Unlock()
+	if probes == 0 || probes > 100/5 {
+		t.Fatalf("looked for a hole at 7 %d times", probes)
+	}
+}
+
+// A hole at the head is skipped once it has stayed missing for HoleWait,
+// by looking past it, without reading sequence.json again.
+func TestLiveSkipsHoleAtHead(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	f.add(5, 1)
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	l := newLive(f, s, "5")
+	l.IdleWait = time.Millisecond
+	l.HoleWait = 200 * time.Millisecond
+	var mu sync.Mutex
+	asked6 := 0
+	f.onReq = func(seq int64) {
+		mu.Lock()
+		asked6 += map[bool]int{true: 1}[seq == 6]
+		publish := asked6 == 3
+		mu.Unlock()
+		if publish && seq == 6 {
+			// 6 is never published; 7 and 8 are.
+			f.add(7, 2)
+			f.add(8, 3)
+		}
+	}
+	begin := time.Now()
+	runUntil(t, l, func() bool { return s.Total() == 3 })
+	if got := cursor(t, s); got != 9 {
+		t.Fatalf("cursor %d after the hole, want 9", got)
+	}
+	if waited := time.Since(begin); waited < l.HoleWait {
+		t.Fatalf("skipped the hole after %v, before HoleWait", waited)
+	}
+	f.mu.Lock()
+	reads := f.sequenceReads
+	f.mu.Unlock()
+	if reads != 1 {
+		t.Fatalf("%d reads of sequence.json, want 1", reads)
+	}
+}
+
+// A file past next can land before next itself: the loop asks for next
+// again before skipping it.
+func TestLiveHoleProbeAsksNextAgain(t *testing.T) {
+	f := &fakeFeed{files: map[int64]*r2z2.Ephemeral{}}
+	f.add(5, 1)
+	for seq := int64(7); seq <= 20; seq++ {
+		f.add(seq, 100+seq)
+	}
+	s := newStore(t, t.TempDir())
+	defer s.Close()
+	l := newLive(f, s, "5")
+	l.IdleWait = time.Millisecond
+	l.HoleWait = 20 * time.Millisecond
+	// The pointer read at the first 404 says 5, so 6 is the head.
+	f.mu.Lock()
+	f.pointer = 5
+	f.mu.Unlock()
+	var once sync.Once
+	f.onReq = func(seq int64) {
+		if seq > 6 {
+			// The look past 6 finds a file; 6 lands right after.
+			once.Do(func() { f.add(6, 2) })
+		}
+	}
+	runUntil(t, l, func() bool { return s.Total() == 16 })
+	if _, _, ok, _ := s.Get(2); !ok {
+		t.Fatal("6 was skipped although it landed")
 	}
 }
 

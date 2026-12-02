@@ -453,6 +453,13 @@ replicas behind one IP. Production runs two at 12 s, one 404 every six
 seconds from the IP, at the cost of about three more seconds, on average,
 before a new killmail arrives.
 
+The IP was banned again on 2 December 2026, at about 10 404s a minute.
+zKillboard's own figures for our IP over the 24 hours before showed no
+other client, and Squizz pointed at `sequence.json`: the live feed read it
+after every 404, 13,460 times that day. He wants it read only at startup,
+when a client doesn't know where to begin. The live feed now reads it once
+per start.
+
 The limit is per IP and the cluster leaves from one, which it shares with
 every device behind the same connection. So the process holds every
 request it makes, from all three loops, to `R2Z2_RATE` (2 a second, no
@@ -475,14 +482,21 @@ it keeps up even with that minute.
 **Live feed** ([internal/ingest/live.go](internal/ingest/live.go)). It
 fetches `ephemeral/{N}.json`, stores the killmail and moves to N+1. A 404
 past the feed's pointer (`sequence.json`, which trails the newest file by up
-to 51) is the head: wait `R2Z2_IDLE_WAIT` (six seconds) and ask again. A killmail the feed
-sends again replaces the stored copy.
+to 51) is the head: wait `R2Z2_IDLE_WAIT` (six seconds) and ask again. The
+pointer is read once, at the first 404 after a start, and never again while
+the process runs. A hole at the head looks like the head, except that it
+never fills: once a sequence has answered 404 for a minute (`HoleWait`),
+the loop looks one file past it, then two, up to ten, one look a minute. If
+a later file exists, it asks for the missing one again (files can land out
+of order) and skips it only if it is still missing. In a quiet minute that
+is one more 404. A killmail the feed sends again replaces the stored copy.
 
 The next sequence to fetch is written in the same batch as the killmail, so
 the cursor and the data never disagree. After a crash, a restart or an
 outage of zKillboard the loop resumes where it stopped. A 404 at or below
-the pointer means the file should exist: after a second 404 on it the loop
-tries the next ten. If one of them exists, the missing ones were a hole and
+the pointer read at the start means the file should exist: after a second
+404 on it the loop tries the next ten. If one of them exists, the missing
+ones were a hole and
 are skipped. If none does, the feed expired past the cursor, and a binary
 search finds the oldest file R2Z2 still has. R2Z2 promises 24 hours of feed
 and in November 2026 kept seven days, deleting what is older in bulk rather

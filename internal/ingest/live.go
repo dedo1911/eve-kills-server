@@ -41,6 +41,10 @@ type Live struct {
 	// "excessive 404 responses": processes behind one IP each wait six
 	// seconds times their number. Default six seconds.
 	IdleWait time.Duration
+	// HoleWait is how long a sequence keeps answering 404 at the head
+	// before the loop looks one file further for a hole, and the time
+	// between two looks. Default one minute.
+	HoleWait time.Duration
 	// MaxBackoff caps the wait after errors.
 	MaxBackoff time.Duration
 	// Start is where a store without a cursor starts: "latest" (the head of
@@ -54,6 +58,17 @@ type Live struct {
 	// misses counts consecutive 404s on the same sequence below the
 	// pointer.
 	misses int
+	// head is the pointer sequence.json gave, read once after a start;
+	// headRead says it was, headAt when a failed read was tried.
+	head     int64
+	headRead bool
+	headAt   time.Time
+	// missedSeq has answered 404 since missedAt (zero after a hit). probe
+	// is how far past it the loop last looked for a hole, at probedAt.
+	missedSeq int64
+	missedAt  time.Time
+	probe     int64
+	probedAt  time.Time
 }
 
 // holeProbe is how many sequences past a missing one are tried before
@@ -71,6 +86,9 @@ const defaultLookback = 3_000_000
 func (l *Live) defaults() {
 	if l.IdleWait <= 0 {
 		l.IdleWait = 6 * time.Second
+	}
+	if l.HoleWait <= 0 {
+		l.HoleWait = time.Minute
 	}
 	if l.MaxBackoff <= 0 {
 		l.MaxBackoff = 2 * time.Minute
@@ -93,6 +111,8 @@ func (l *Live) defaults() {
 // the store fails.
 func (l *Live) Run(ctx context.Context) error {
 	l.defaults()
+	// sequence.json is read once per start (see notFound).
+	l.headRead, l.headAt, l.missedAt, l.probedAt = false, time.Time{}, time.Time{}, time.Time{}
 	// The live feed's requests go before the backfill's and the history
 	// import's (see r2z2.Urgent).
 	ctx = r2z2.Urgent(ctx)
@@ -109,6 +129,7 @@ func (l *Live) Run(ctx context.Context) error {
 		case err == nil:
 			failures = 0
 			l.misses = 0
+			l.missedAt = time.Time{}
 			km, perr := fromEphemeral(e)
 			if perr != nil {
 				payloadErrors++
@@ -179,20 +200,38 @@ func fromEphemeral(e *r2z2.Ephemeral) (store.Killmail, error) {
 	return store.Killmail{ID: info.ID, Day: info.Day, Record: rec}, nil
 }
 
-// notFound decides what a 404 on next means. Past the pointer it is the
-// head of the feed: wait and ask again. At or below it the file should
-// exist: after a second 404 the sequence is a hole (the next ones exist)
-// or the feed expired past it (they don't), and the cursor moves on.
+// notFound decides what a 404 on next means.
+//
+// zKillboard wants sequence.json read only at startup (Squizz,
+// 2026-12-02): we read it after every 404 and the IP got banned. So the
+// first 404 after a start reads the pointer, once. At or below it the file
+// should exist: after a second 404 the sequence is a hole (the next ones
+// exist) or the feed expired past it during a downtime (they don't), and
+// the cursor moves on.
+//
+// Past the pointer it is the head of the feed: wait and ask again. A hole
+// at the head looks the same, except that it never fills, so once next has
+// been missing for HoleWait the loop looks one file further, then two, up
+// to holeProbe, one look per HoleWait. A file found there means next was
+// skipped; the loop then takes the first file from next on that exists.
 func (l *Live) notFound(ctx context.Context, next int64) (int64, time.Duration, error) {
-	head, err := l.Feed.Sequence(ctx)
-	if err != nil {
-		l.Log.Warn("live feed: sequence.json", "err", err)
-		return next, l.IdleWait, nil
+	now := time.Now()
+	if l.missedAt.IsZero() || l.missedSeq != next {
+		l.missedSeq, l.missedAt, l.probe = next, now, 0
 	}
-	l.Metrics.livePointer.Set(float64(head))
-	if next > head {
+	if !l.headRead && (l.headAt.IsZero() || now.Sub(l.headAt) >= l.HoleWait) {
+		l.headAt = now
+		head, err := l.Feed.Sequence(ctx)
+		if err != nil {
+			l.Log.Warn("live feed: sequence.json", "err", err)
+			return next, l.IdleWait, nil
+		}
+		l.headRead, l.head = true, head
+		l.Metrics.livePointer.Set(float64(head))
+	}
+	if next > l.head {
 		l.misses = 0
-		return next, l.IdleWait, nil
+		return l.holeAtHead(ctx, next, now)
 	}
 	l.misses++
 	if l.misses < 2 {
@@ -202,15 +241,13 @@ func (l *Live) notFound(ctx context.Context, next int64) (int64, time.Duration, 
 	for i := int64(1); i <= holeProbe; i++ {
 		_, err := l.Feed.Ephemeral(ctx, next+i)
 		if err == nil {
-			l.Log.Warn("skipping missing sequences", "from", next, "to", next+i-1)
-			l.Metrics.liveSkipped.WithLabelValues("hole").Add(float64(i))
-			return next + i, 0, l.Store.SetCursor(next + i)
+			return l.skipHole(next, next+i)
 		}
 		if !errors.Is(err, r2z2.ErrNotFound) {
 			return next, l.IdleWait, nil
 		}
 	}
-	oldest, err := findOldest(ctx, l.Feed, next+holeProbe, head)
+	oldest, err := findOldest(ctx, l.Feed, next+holeProbe, l.head)
 	if err != nil {
 		l.Log.Warn("live feed: looking for the oldest file", "err", err)
 		return next, l.IdleWait, nil
@@ -219,6 +256,42 @@ func (l *Live) notFound(ctx context.Context, next int64) (int64, time.Duration, 
 		"from", next, "to", oldest-1)
 	l.Metrics.liveSkipped.WithLabelValues("expired").Add(float64(oldest - next))
 	return oldest, 0, l.Store.SetCursor(oldest)
+}
+
+// holeAtHead looks past next, which has been missing past the pointer,
+// for a file published after it (see notFound).
+func (l *Live) holeAtHead(ctx context.Context, next int64, now time.Time) (int64, time.Duration, error) {
+	if now.Sub(l.missedAt) < l.HoleWait || now.Sub(l.probedAt) < l.HoleWait {
+		return next, l.IdleWait, nil
+	}
+	l.probedAt = now
+	l.probe = min(l.probe+1, holeProbe)
+	if _, err := l.Feed.Ephemeral(ctx, next+l.probe); err != nil {
+		// Still the head (or a failure the next 404 will retry).
+		return next, l.IdleWait, nil
+	}
+	// next+probe exists. Files are numbered in order but may land out of
+	// order, so next itself is asked again before anything is skipped.
+	for i := int64(0); i < l.probe; i++ {
+		_, err := l.Feed.Ephemeral(ctx, next+i)
+		if err == nil {
+			return l.skipHole(next, next+i)
+		}
+		if !errors.Is(err, r2z2.ErrNotFound) {
+			return next, l.IdleWait, nil
+		}
+	}
+	return l.skipHole(next, next+l.probe)
+}
+
+// skipHole moves the cursor from next to to, the first file that exists.
+func (l *Live) skipHole(next, to int64) (int64, time.Duration, error) {
+	if to == next {
+		return next, 0, nil
+	}
+	l.Log.Warn("skipping missing sequences", "from", next, "to", to-1)
+	l.Metrics.liveSkipped.WithLabelValues("hole").Add(float64(to - next))
+	return to, 0, l.Store.SetCursor(to)
 }
 
 // start returns the stored cursor, or picks and stores the first sequence.
