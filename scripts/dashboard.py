@@ -386,8 +386,8 @@ y[0] += 4
 # Search: /v1/killmails/search, newest first or by value.
 row("Search")
 VAL = 'sort="value"'
-stat(0, 4, "Searches by value/s", "Searches with sort=value answered per second, every replica. Each page "
-     "walks its whole window again.",
+stat(0, 4, "Searches by value/s", "Searches with sort=value answered per second, every replica. A page reads "
+     "the head of every day of its window from the value index, or walks the whole window when it scans.",
      f"sum({rate('evekills_search_duration_seconds_count', VAL)}) or vector(0)", "reqps", 2)
 stat(4, 4, "Truncated by value", "Share of the searches by value in the time range that stopped at their cap "
      "(1,000,000 index entries and records) and ranked only the newest part of the window (X-Truncated).",
@@ -396,17 +396,45 @@ stat(4, 4, "Truncated by value", "Share of the searches by value in the time ran
      "percentunit", 1,
      [{"color": OK, "value": None}, {"color": WARN, "value": 0.1}, {"color": BAD, "value": 0.5}], graph="none")
 ts(8, 16, "Search latency by order", "Time to answer a search that got past the checks: newest first reads "
-   "at most 50,000 entries a page, by value the whole window up to its cap.",
+   "at most 50,000 entries a page, by value about limit + days entries from the value index, or the whole "
+   "window up to its cap when it scans.",
    [target(f"histogram_quantile({q}, sum by (le, sort) ({rate('evekills_search_duration_seconds_bucket')}))",
            f"{{{{sort}}}} {name}", ref)
     for (q, name, ref) in ((0.5, "p50", "A"), (0.95, "p95", "B"), (0.99, "p99", "C"))],
    "s", h=8)
 y[0] += 4
-stat(0, 8, "Truncated searches", "Searches by value that stopped at their cap in the time range.",
+stat(0, 4, "Truncated searches", "Searches by value that stopped at their cap in the time range.",
      f"sum(increase({m('evekills_search_truncated_total')}[$__range])) or vector(0)", "short", 0, graph="none")
+stat(4, 4, "Scan fallbacks by value", "Share of the searches by value in the time range that should have "
+     "been read from the value index and were scanned instead: backfill (the index does not cover the window "
+     "yet) or budget (the index read more than 100,000 entries and records). The scans of small sets are not "
+     "counted: they are the faster way.",
+     f"(sum(increase({m('evekills_search_value_path_total', 'path=~\"backfill|budget\"')}[$__range]))"
+     f" / sum(increase({m('evekills_search_value_path_total')}[$__range]))) or vector(0)",
+     "percentunit", 1,
+     [{"color": OK, "value": None}, {"color": WARN, "value": 0.05}, {"color": BAD, "value": 0.25}], graph="none")
+y[0] += 4
+gauge(0, 8, "Value index backfill by replica", "How far the backfill of the value index has got, newest day "
+      "first, in killmails walked since the start over those it had left, per replica. Killmails stored since "
+      "the index exists are indexed as they come; a window that starts after the day walked is read from the "
+      "index already.",
+      f"({m('evekills_value_index_complete')} == 1) or on (pod) clamp_max("
+      f"{m('evekills_value_index_backfill_killmails_total')}"
+      f" / on (pod) {m('evekills_value_index_backfill_target_killmails')}, 1)")
+ts(8, 16, "Searches by value by path", "Searches by value answered per second, every replica, by how: index "
+   "(the value index), scan (every set small: an entity read from its own index), backfill and budget (scans "
+   "that fell back).",
+   [target(f"sum by (path) ({rate('evekills_search_value_path_total')})", "{{path}}")],
+   "reqps", stack=True, overrides={"index": OK, "scan": BLUE, "backfill": WARN, "budget": BAD})
+y[0] += 4
+stat(0, 8, "Value index walked back to", "The day the value index backfill has reached, least far back in "
+     "any replica; empty once it is done or before it starts.",
+     f"max({m('evekills_value_index_backfill_day_timestamp_seconds')} > 0"
+     f" unless on (pod) {m('evekills_value_index_complete')} == 1) * 1000",
+     "dateTimeAsLocalNoDateIfToday", graph="none")
 y[0] += 4
 ts(0, 12, "Search reads", "Index entries and records one search read, p95 by order; the cap of a search by "
-   "value is 1,000,000.",
+   "value that scans is 1,000,000.",
    [target(f"histogram_quantile(0.95, sum by (le, sort) ({rate('evekills_search_examined_bucket')}))",
            "{{sort}} p95")], "short")
 ts(12, 12, "Searches by order", "Searches answered per second by order, every replica.",
