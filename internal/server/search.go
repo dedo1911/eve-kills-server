@@ -29,9 +29,11 @@ const (
 	// search page reads at most before it stops and says where.
 	DefaultSearchExamine = 50000
 	// DefaultValueExamine is how many index entries and records a search
-	// by value reads at most. Every page of it ranks the whole window, so
-	// it does not stop and go on like the newest-first search: past this
-	// it ranks only the newest part and says so with X-Truncated.
+	// by value reads at most when it scans (while the value index does not
+	// cover its window, or when the index would read too much). Every page
+	// of the scan ranks the whole window, so it does not stop and go on
+	// like the newest-first search: past this it ranks only the newest part
+	// and says so with X-Truncated.
 	DefaultValueExamine = 1000000
 	// ValueDays is the window of a search by value whose filter set gives
 	// no from: the last 90 days, from midnight UTC.
@@ -239,7 +241,8 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 // ones the value pass has not reached) are left out. X-More and
 // X-Next-Before with X-Next-Before-Value page as in the newest-first
 // search; X-Truncated says the walk stopped at its cap and ranked only the
-// killmails from X-Scanned-From on.
+// killmails from X-Scanned-From on, which only the scan does: the store
+// reads the value index when it can (store.SearchByValue).
 func (s *Server) searchByValue(w http.ResponseWriter, r *http.Request, q store.SearchQuery, body searchBody, limit int, prices bool, start time.Time) {
 	var after *store.ValueRef
 	if body.BeforeValue != nil {
@@ -247,7 +250,7 @@ func (s *Server) searchByValue(w http.ResponseWriter, r *http.Request, q store.S
 	}
 	var rows [][]byte
 	all := true
-	res, err := s.store.SearchByValue(r.Context(), q, totalValue, after, limit, s.valueExamine, func(ref store.Ref, _ float64, rec []byte) error {
+	res, err := s.store.SearchByValue(r.Context(), q, after, limit, s.valueExamine, func(ref store.Ref, _ float64, rec []byte) error {
 		if prices {
 			var ok bool
 			rec, ok = s.pricedRecord(true, ref.ID, rec)
@@ -283,6 +286,7 @@ func (s *Server) searchByValue(w http.ResponseWriter, r *http.Request, q store.S
 	}
 	s.metrics.killmails.Add(float64(len(rows)))
 	s.metrics.searched("value", time.Since(start), res.Examined, res.Truncated)
+	s.metrics.searchedByValue(res.Path)
 }
 
 // zkbFields are the fields of zkb a search reads. TotalValue is nil for an
@@ -308,15 +312,6 @@ func readZKB(rec []byte) (zkbFields, bool) {
 		return z, false
 	}
 	return k.ZKB, true
-}
-
-// totalValue reads zkb.totalValue, false when the record has none.
-func totalValue(rec []byte) (float64, bool) {
-	z, ok := readZKB(rec)
-	if !ok || z.TotalValue == nil {
-		return 0, false
-	}
-	return *z.TotalValue, true
 }
 
 // searchQuery reads one filter set, limit and before from the query
@@ -449,6 +444,7 @@ func (f searchFilter) set() (store.SearchSet, error) {
 	if f.MinValue != nil && f.MaxValue != nil && *f.MinValue > *f.MaxValue {
 		return set, errors.New("min_value is above max_value")
 	}
+	set.MinValue, set.MaxValue = f.MinValue, f.MaxValue
 	if f.ids() == 0 && from.IsZero() {
 		return set, errors.New("unbounded search: give systems, ships, characters, corporations, alliances or from")
 	}
