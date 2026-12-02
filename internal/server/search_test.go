@@ -469,3 +469,76 @@ func TestReadZKB(t *testing.T) {
 		}
 	}
 }
+
+func TestSearchMetrics(t *testing.T) {
+	reg := prometheus.NewRegistry()
+	srv := New(Options{Logger: slog.New(slog.NewTextHandler(io.Discard, nil)), Registry: reg, Version: "test"})
+	// Both orders and the truncations exist at zero before any search.
+	count := func(sort string) uint64 {
+		t.Helper()
+		fams, err := reg.Gather()
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range fams {
+			if f.GetName() != "evekills_search_duration_seconds" {
+				continue
+			}
+			for _, s := range f.GetMetric() {
+				if s.GetLabel()[0].GetValue() == sort {
+					return s.GetHistogram().GetSampleCount()
+				}
+			}
+		}
+		t.Fatalf("no evekills_search_duration_seconds{sort=%q}", sort)
+		return 0
+	}
+	truncated := func() float64 {
+		t.Helper()
+		fams, _ := reg.Gather()
+		for _, f := range fams {
+			if f.GetName() == "evekills_search_truncated_total" {
+				return f.GetMetric()[0].GetCounter().GetValue()
+			}
+		}
+		t.Fatal("no evekills_search_truncated_total")
+		return 0
+	}
+	if count("newest") != 0 || count("value") != 0 || truncated() != 0 {
+		t.Fatal("not zero at start")
+	}
+	srv.metrics.searched("value", time.Second, 1000, true)
+	srv.metrics.searched("newest", time.Millisecond, 10, false)
+	if count("newest") != 1 || count("value") != 1 || truncated() != 1 {
+		t.Fatalf("after two searches: %d %d %v", count("newest"), count("value"), truncated())
+	}
+
+	// The handler records both orders, and a truncation.
+	ts, vsrv := setupValueSearch(t)
+	before := testutilCount(t, vsrv)
+	get(t, ts.URL+"/v1/killmails/search?systems=142")
+	vsrv.valueExamine = 4
+	get(t, ts.URL+"/v1/killmails/search?systems=142,187&sort=value")
+	get(t, ts.URL+"/v1/killmails/search?systems=142&sort=bogus")
+	if got := testutilCount(t, vsrv); got != before+2 {
+		t.Fatalf("searches recorded: %d, want %d", got, before+2)
+	}
+}
+
+// testutilCount sums the searches recorded under both orders.
+func testutilCount(t *testing.T, s *Server) uint64 {
+	t.Helper()
+	reg := prometheus.NewRegistry()
+	reg.MustRegister(s.metrics.searchDuration)
+	fams, err := reg.Gather()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var n uint64
+	for _, f := range fams {
+		for _, m := range f.GetMetric() {
+			n += m.GetHistogram().GetSampleCount()
+		}
+	}
+	return n
+}
