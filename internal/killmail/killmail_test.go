@@ -112,3 +112,34 @@ func TestSplit(t *testing.T) {
 		t.Fatalf("esi %s\nzkb %s", gotESI, gotZKB)
 	}
 }
+
+func TestZKBOfAndTimeOf(t *testing.T) {
+	zkb := `{"locationID":0,"hash":"33490a1adab3490747d021641ba675c56519ab5d","totalValue":178617850.65,"labels":["npc"]}`
+	rec, err := Build([]byte(esi), []byte(zkb))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(ZKBOf(rec)); got != zkb {
+		t.Fatalf("zkb: %s", got)
+	}
+	empty, _ := Build([]byte(`{}`), []byte(`{}`))
+	if got := string(ZKBOf(empty)); got != `{}` {
+		t.Fatalf("empty zkb: %s", got)
+	}
+	for _, bad := range []string{`{"killmail_id":1}`, `{"zkb":1}`, ``} {
+		if z := ZKBOf([]byte(bad)); z != nil {
+			t.Fatalf("%s: %s", bad, z)
+		}
+	}
+	want := time.Date(2022, 4, 23, 22, 10, 19, 0, time.UTC)
+	if got, err := TimeOf(rec); err != nil || !got.Equal(want) {
+		t.Fatalf("time: %v %v", got, err)
+	}
+	// Spaces around the colon: the slow path.
+	if got, err := TimeOf([]byte(`{"killmail_time" : "2022-04-23T22:10:19Z"}`)); err != nil || !got.Equal(want) {
+		t.Fatalf("time, slow path: %v %v", got, err)
+	}
+	if _, err := TimeOf([]byte(`not json`)); err == nil {
+		t.Fatal("no error for a broken record")
+	}
+}

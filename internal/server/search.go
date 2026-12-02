@@ -28,6 +28,14 @@ const (
 	// DefaultSearchExamine is how many index entries and records one
 	// search page reads at most before it stops and says where.
 	DefaultSearchExamine = 50000
+	// DefaultValueExamine is how many index entries and records a search
+	// by value reads at most. Every page of it ranks the whole window, so
+	// it does not stop and go on like the newest-first search: past this
+	// it ranks only the newest part and says so with X-Truncated.
+	DefaultValueExamine = 1000000
+	// ValueDays is the window of a search by value whose filter set gives
+	// no from: the last 90 days, from midnight UTC.
+	ValueDays = 90
 )
 
 // searchFilter is one filter set, as the query string or the JSON body
@@ -64,6 +72,10 @@ type searchBody struct {
 	Filters []searchFilter `json:"filters"`
 	Limit   int            `json:"limit"`
 	Before  int64          `json:"before"`
+	// Sort is "newest" (the default) or "value".
+	Sort string `json:"sort"`
+	// BeforeValue goes with Before in a search by value.
+	BeforeValue *float64 `json:"before_value"`
 }
 
 // searchComplete reports whether a search answers for the whole archive:
@@ -96,6 +108,27 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	byValue := false
+	switch body.Sort {
+	case "", "newest":
+	case "value":
+		byValue = true
+	default:
+		writeError(w, http.StatusBadRequest, "sort: want newest or value")
+		return
+	}
+	if !byValue && body.BeforeValue != nil {
+		writeError(w, http.StatusBadRequest, "before_value: only with sort=value")
+		return
+	}
+	if byValue && (body.Before > 0) != (body.BeforeValue != nil) {
+		writeError(w, http.StatusBadRequest, "before and before_value: give both, from X-Next-Before and X-Next-Before-Value")
+		return
+	}
+	if body.BeforeValue != nil && (math.IsNaN(*body.BeforeValue) || math.IsInf(*body.BeforeValue, 0)) {
+		writeError(w, http.StatusBadRequest, "before_value: want a number")
+		return
+	}
 	filters := body.Filters
 	switch {
 	case body.Filters == nil:
@@ -121,6 +154,9 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	}
 	var q store.SearchQuery
 	for i, f := range filters {
+		if byValue && f.From == "" {
+			f.From = killmail.DayOf(s.now().UTC().AddDate(0, 0, -ValueDays)).String()
+		}
 		set, err := f.set()
 		if err != nil {
 			if len(filters) > 1 {
@@ -143,7 +179,7 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "before: want a killmail ID")
 		return
 	}
-	if body.Before > 0 {
+	if body.Before > 0 && !byValue {
 		ref, found, err := s.store.RefOf(body.Before)
 		if err != nil {
 			s.fail(w, r, err)
@@ -158,6 +194,10 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 	if q.SearchRanges() > MaxSearchRanges {
 		writeError(w, http.StatusBadRequest, "too many index ranges: at most "+strconv.Itoa(MaxSearchRanges)+
 			" (an id is one, or two with both roles or sides)")
+		return
+	}
+	if byValue {
+		s.searchByValue(w, r, q, body, limit, prices)
 		return
 	}
 	// The headers go before the body, so read the page first.
@@ -190,6 +230,90 @@ func (s *Server) search(w http.ResponseWriter, r *http.Request) {
 		out.WriteByte('\n')
 	}
 	s.metrics.killmails.Add(float64(len(rows)))
+}
+
+// searchByValue answers a search ordered by zkb.totalValue, highest first,
+// then by killmail ID, highest first. Killmails without a value (archived
+// ones the value pass has not reached) are left out. X-More and
+// X-Next-Before with X-Next-Before-Value page as in the newest-first
+// search; X-Truncated says the walk stopped at its cap and ranked only the
+// killmails from X-Scanned-From on.
+func (s *Server) searchByValue(w http.ResponseWriter, r *http.Request, q store.SearchQuery, body searchBody, limit int, prices bool) {
+	var after *store.ValueRef
+	if body.BeforeValue != nil {
+		after = &store.ValueRef{Value: *body.BeforeValue, ID: body.Before}
+	}
+	var rows [][]byte
+	all := true
+	res, err := s.store.SearchByValue(r.Context(), q, totalValue, after, limit, s.valueExamine, func(ref store.Ref, _ float64, rec []byte) error {
+		if prices {
+			var ok bool
+			rec, ok = s.pricedRecord(true, ref.ID, rec)
+			all = all && ok
+		}
+		rows = append(rows, rec)
+		return nil
+	})
+	if err != nil {
+		if r.Context().Err() != nil {
+			return
+		}
+		s.fail(w, r, err)
+		return
+	}
+	h := w.Header()
+	if res.More {
+		h.Set("X-Next-Before", strconv.FormatInt(res.Next.ID, 10))
+		h.Set("X-Next-Before-Value", strconv.FormatFloat(res.Next.Value, 'f', -1, 64))
+	}
+	h.Set("X-More", strconv.FormatBool(res.More))
+	h.Set("X-Truncated", strconv.FormatBool(res.Truncated))
+	if res.Truncated {
+		h.Set("X-Scanned-From", res.ScannedTo.Day.String())
+	}
+	h.Set("X-Complete", strconv.FormatBool(s.searchComplete()))
+	h.Set("Cache-Control", cacheControl("public, max-age=60", all))
+	out := s.compressed(w, r, "application/x-ndjson")
+	defer out.Close()
+	for _, rec := range rows {
+		out.Write(rec)
+		out.WriteByte('\n')
+	}
+	s.metrics.killmails.Add(float64(len(rows)))
+}
+
+// zkbFields are the fields of zkb a search reads. TotalValue is nil for an
+// archived killmail the value pass has not reached.
+type zkbFields struct {
+	TotalValue *float64 `json:"totalValue"`
+	Solo       bool     `json:"solo"`
+	NPC        bool     `json:"npc"`
+	Awox       bool     `json:"awox"`
+}
+
+// readZKB decodes the zkb of a record, from the end of the record where
+// Build puts it, or from the whole record when that fails.
+func readZKB(rec []byte) (zkbFields, bool) {
+	var z zkbFields
+	if zkb := killmail.ZKBOf(rec); zkb != nil && json.Unmarshal(zkb, &z) == nil {
+		return z, true
+	}
+	var k struct {
+		ZKB zkbFields `json:"zkb"`
+	}
+	if json.Unmarshal(rec, &k) != nil {
+		return z, false
+	}
+	return k.ZKB, true
+}
+
+// totalValue reads zkb.totalValue, false when the record has none.
+func totalValue(rec []byte) (float64, bool) {
+	z, ok := readZKB(rec)
+	if !ok || z.TotalValue == nil {
+		return 0, false
+	}
+	return *z.TotalValue, true
 }
 
 // searchQuery reads one filter set, limit and before from the query
@@ -257,6 +381,14 @@ func searchQuery(r *http.Request) (searchBody, error) {
 		}
 		b.Before = id
 	}
+	b.Sort = q.Get("sort")
+	if s := q.Get("before_value"); s != "" {
+		x, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return b, errors.New("before_value: want a number")
+		}
+		b.BeforeValue = &x
+	}
 	return b, nil
 }
 
@@ -321,25 +453,30 @@ func (f searchFilter) set() (store.SearchSet, error) {
 		return set, nil
 	}
 	set.Accept = func(rec []byte) bool {
-		var k struct {
-			Time time.Time `json:"killmail_time"`
-			ZKB  struct {
-				TotalValue float64 `json:"totalValue"`
-				Solo       bool    `json:"solo"`
-				NPC        bool    `json:"npc"`
-				Awox       bool    `json:"awox"`
-			} `json:"zkb"`
+		if fromExact || toExact {
+			t, err := killmail.TimeOf(rec)
+			if err != nil || fromExact && t.Before(from) || toExact && t.After(to) {
+				return false
+			}
 		}
-		if json.Unmarshal(rec, &k) != nil {
+		if f.MinValue == nil && f.MaxValue == nil && f.Solo == nil && f.NPC == nil && f.Awox == nil {
+			return true
+		}
+		z, ok := readZKB(rec)
+		if !ok {
 			return false
 		}
+		// No value yet counts as 0.
+		var v float64
+		if z.TotalValue != nil {
+			v = *z.TotalValue
+		}
 		switch {
-		case fromExact && k.Time.Before(from), toExact && k.Time.After(to),
-			f.MinValue != nil && k.ZKB.TotalValue < *f.MinValue,
-			f.MaxValue != nil && k.ZKB.TotalValue > *f.MaxValue,
-			f.Solo != nil && k.ZKB.Solo != *f.Solo,
-			f.NPC != nil && k.ZKB.NPC != *f.NPC,
-			f.Awox != nil && k.ZKB.Awox != *f.Awox:
+		case f.MinValue != nil && v < *f.MinValue,
+			f.MaxValue != nil && v > *f.MaxValue,
+			f.Solo != nil && z.Solo != *f.Solo,
+			f.NPC != nil && z.NPC != *f.NPC,
+			f.Awox != nil && z.Awox != *f.Awox:
 			return false
 		}
 		return true
