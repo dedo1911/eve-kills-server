@@ -274,3 +274,198 @@ func TestSearchErrors(t *testing.T) {
 		}
 	}
 }
+
+// setupValueSearch adds to setupSearch a killmail without a value yet (106)
+// and one worth as much as 105 (107), and puts the clock a few days after
+// them.
+func setupValueSearch(t *testing.T) (*httptest.Server, *Server) {
+	t.Helper()
+	ts, srv, st := setupSearch(t)
+	var kms []store.Killmail
+	for _, k := range []struct {
+		id  int64
+		zkb string
+	}{{106, `{"hash":"abc"}`}, {107, `{"totalValue":4000000}`}} {
+		esi := fmt.Sprintf(`{"attackers":[{"character_id":3,"corporation_id":10,"ship_type_id":621}],"killmail_id":%d,`+
+			`"killmail_time":"2026-11-22T12:00:00Z","solar_system_id":142,"victim":{"character_id":5,"corporation_id":10,"ship_type_id":587}}`, k.id)
+		rec, err := killmail.Build([]byte(esi), []byte(k.zkb))
+		if err != nil {
+			t.Fatal(err)
+		}
+		kms = append(kms, store.Killmail{ID: k.id, Day: 20261122, Record: rec})
+	}
+	if _, err := st.PutHistory(kms); err != nil {
+		t.Fatal(err)
+	}
+	srv.now = func() time.Time { return time.Date(2026, 11, 25, 8, 0, 0, 0, time.UTC) }
+	return ts, srv
+}
+
+// valuePages follows X-Next-Before and X-Next-Before-Value while X-More is
+// true, by GET or, with a body, by POST.
+func valuePages(t *testing.T, url, body string) (string, int) {
+	t.Helper()
+	var all []string
+	before, value, n := "", "", 0
+	for {
+		var resp *http.Response
+		var got string
+		if body == "" {
+			u := url
+			if before != "" {
+				u += "&before=" + before + "&before_value=" + value
+			}
+			resp, got = get(t, u)
+		} else {
+			b := body
+			if before != "" {
+				b = strings.TrimSuffix(b, "}") + `,"before":` + before + `,"before_value":` + value + `}`
+			}
+			resp, got = post(t, url, b)
+		}
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s %s: %d %s", url, body, resp.StatusCode, got)
+		}
+		if resp.Header.Get("X-Truncated") != "false" {
+			t.Fatalf("%s: truncated", url)
+		}
+		n++
+		if s := ids(t, got); s != "" {
+			all = append(all, s)
+		}
+		if resp.Header.Get("X-More") != "true" {
+			if resp.Header.Get("X-Next-Before") != "" || resp.Header.Get("X-Next-Before-Value") != "" {
+				t.Fatalf("%s: a cursor on the last page", url)
+			}
+			return strings.Join(all, " "), n
+		}
+		before, value = resp.Header.Get("X-Next-Before"), resp.Header.Get("X-Next-Before-Value")
+		if n > 100 {
+			t.Fatal("no end")
+		}
+	}
+}
+
+func TestSearchByValue(t *testing.T) {
+	ts, srv := setupValueSearch(t)
+	// Values: 103 300M, 101 50M, 105 and 107 4M, 102 2M, 100 1M, 104 100k;
+	// 106 has none and never comes.
+	for _, c := range []struct{ query, want string }{
+		{"systems=142&sort=value", "103 101 107 105 100"},
+		{"systems=142,187&sort=value", "103 101 107 105 102 100 104"},
+		{"systems=142&sort=value&min_value=3000000", "103 101 107 105"},
+		{"characters=1&side=kill&sort=value", "103 100"},
+		{"systems=142&sort=value&from=20261121", "103 107 105"},
+		{"from=20261120&sort=value&solo=false", "103 101 107 105 102 104"},
+		// Without from, the last 90 days.
+		{"ships=587&sort=value", "101 107 105 102 100"},
+		{"systems=142&sort=newest", "107 106 105 103 101 100"},
+	} {
+		resp, body := get(t, ts.URL+"/v1/killmails/search?"+c.query, "Accept-Encoding", "gzip")
+		if resp.StatusCode != 200 || ids(t, body) != c.want {
+			t.Errorf("%s: %d %q, want %q", c.query, resp.StatusCode, ids(t, body), c.want)
+			continue
+		}
+		h := resp.Header
+		if h.Get("Content-Encoding") != "gzip" || h.Get("X-More") != "false" || h.Get("X-Next-Before") != "" ||
+			h.Get("X-Next-Before-Value") != "" {
+			t.Errorf("%s: headers %v", c.query, h)
+		}
+		if strings.Contains(c.query, "sort=value") != (h.Get("X-Truncated") == "false") {
+			t.Errorf("%s: X-Truncated %q", c.query, h.Get("X-Truncated"))
+		}
+	}
+
+	// Pages of one and two, ties across them, by GET and POST.
+	for _, limit := range []string{"1", "2", "3"} {
+		if got, n := valuePages(t, ts.URL+"/v1/killmails/search?systems=142,187&sort=value&limit="+limit, ""); got != "103 101 107 105 102 100 104" || n < 3 {
+			t.Errorf("limit %s: %q in %d pages", limit, got, n)
+		}
+	}
+	// Two sets: 103 and 100 match both and come once.
+	got, _ := valuePages(t, ts.URL+"/v1/killmails/search", `{"filters":[{"systems":[142]},{"characters":[1]}],"sort":"value","limit":2}`)
+	if got != "103 101 107 105 102 100" {
+		t.Errorf("two sets: %q", got)
+	}
+	// The cursor is exact: values with decimals come back as they were.
+	resp, _ := get(t, ts.URL+"/v1/killmails/search?systems=142,187&sort=value&limit=4")
+	if resp.Header.Get("X-Next-Before") != "105" || resp.Header.Get("X-Next-Before-Value") != "4000000" {
+		t.Errorf("cursor: %v", resp.Header)
+	}
+	_, body := get(t, ts.URL+"/v1/killmails/search?systems=142,187&sort=value&before=105&before_value=4000000.5")
+	if ids(t, body) != "107 105 102 100 104" {
+		t.Errorf("between values: %q", ids(t, body))
+	}
+
+	// Long after: the default window holds none of them, a from does.
+	srv.now = func() time.Time { return time.Date(2027, 6, 1, 0, 0, 0, 0, time.UTC) }
+	if _, body := get(t, ts.URL+"/v1/killmails/search?systems=142&sort=value"); ids(t, body) != "" {
+		t.Errorf("default window: %q", ids(t, body))
+	}
+	if _, body := get(t, ts.URL+"/v1/killmails/search?systems=142&sort=value&from=20261101"); ids(t, body) != "103 101 107 105 100" {
+		t.Errorf("explicit from: %q", ids(t, body))
+	}
+	// With no list, the default window bounds the walk over the day index.
+	srv.now = func() time.Time { return time.Date(2026, 11, 25, 8, 0, 0, 0, time.UTC) }
+	if resp, body := get(t, ts.URL+"/v1/killmails/search?sort=value&limit=2"); resp.StatusCode != 200 || ids(t, body) != "103 101" {
+		t.Errorf("no list: %d %q", resp.StatusCode, body)
+	}
+
+	// The cap: the ranking covers the newest part and says from where.
+	srv.valueExamine = 4
+	resp, body = get(t, ts.URL+"/v1/killmails/search?systems=142,187&sort=value")
+	if resp.StatusCode != 200 || resp.Header.Get("X-Truncated") != "true" || resp.Header.Get("X-Scanned-From") == "" ||
+		ids(t, body) == "103 101 107 105 102 100 104" {
+		t.Errorf("cap: %d %v %q", resp.StatusCode, resp.Header, ids(t, body))
+	}
+}
+
+func TestSearchByValueErrors(t *testing.T) {
+	ts, _ := setupValueSearch(t)
+	for _, query := range []string{
+		"systems=142&sort=price",
+		"systems=142&before_value=5",
+		"systems=142&sort=newest&before=101&before_value=5",
+		"systems=142&sort=value&before=101",
+		"systems=142&sort=value&before_value=5",
+		"systems=142&sort=value&before=101&before_value=abc",
+		"systems=142&sort=value&before=101&before_value=NaN",
+		"systems=142&sort=value&before=101&before_value=Inf",
+	} {
+		resp, body := get(t, ts.URL+"/v1/killmails/search?"+query)
+		if resp.StatusCode != 400 || !strings.Contains(body, `"error"`) {
+			t.Errorf("%q: %d %s, want 400", query, resp.StatusCode, body)
+		}
+	}
+	for _, body := range []string{
+		`{"systems":[142],"sort":"cheapest"}`,
+		`{"systems":[142],"sort":"value","before":101}`,
+		`{"filters":[{"systems":[142],"sort":"value"}]}`,
+		`{"systems":[142],"before_value":5}`,
+	} {
+		resp, b := post(t, ts.URL+"/v1/killmails/search", body)
+		if resp.StatusCode != 400 || !strings.Contains(b, `"error"`) {
+			t.Errorf("POST %s: %d %s, want 400", body, resp.StatusCode, b)
+		}
+	}
+}
+
+func TestReadZKB(t *testing.T) {
+	for _, c := range []struct {
+		rec   string
+		value float64
+		has   bool
+	}{
+		{`{"killmail_id":1,"zkb":{"totalValue":5.5,"solo":true}}`, 5.5, true},
+		{`{"killmail_id":1,"zkb":{"hash":"x"}}`, 0, false},
+		// Not shaped by Build: the whole record is decoded.
+		{`{"killmail_id":1,"zkb":{"totalValue":7} }`, 7, true},
+		{`{"zkb":{"totalValue":8},"killmail_id":1}`, 8, true},
+		{`{"note":"\"zkb\":{\"x\":1}}","zkb":{"totalValue":9}}`, 9, true},
+	} {
+		v, ok := totalValue([]byte(c.rec))
+		if v != c.value || ok != c.has {
+			t.Errorf("%s: %v %v", c.rec, v, ok)
+		}
+	}
+}

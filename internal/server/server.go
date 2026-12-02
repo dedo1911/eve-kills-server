@@ -67,6 +67,10 @@ type Server struct {
 	metrics   *metrics
 	// searchExamine caps the entries one search page reads.
 	searchExamine int
+	// valueExamine caps the entries one search by value reads.
+	valueExamine int
+	// now is the clock, time.Now outside tests.
+	now func() time.Time
 }
 
 // New builds the server.
@@ -94,6 +98,8 @@ func New(o Options) *Server {
 		metrics:    newMetrics(o.Registry, o.Store),
 
 		searchExamine: DefaultSearchExamine,
+		valueExamine:  DefaultValueExamine,
+		now:           time.Now,
 	}
 	s.handle("GET /{$}", "index", s.index)
 	s.handle("GET /v1/meta", "meta", s.meta)
@@ -144,7 +150,7 @@ func (s *Server) handle(pattern, route string, h http.HandlerFunc) {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h := w.Header()
 	h.Set("Access-Control-Allow-Origin", "*")
-	h.Set("Access-Control-Expose-Headers", "X-Next-After, X-Next-Before, X-More, X-Last-Sequence, X-Complete")
+	h.Set("Access-Control-Expose-Headers", "X-Next-After, X-Next-Before, X-Next-Before-Value, X-More, X-Truncated, X-Scanned-From, X-Last-Sequence, X-Complete")
 	if r.Method == http.MethodOptions {
 		h.Set("Access-Control-Allow-Methods", "GET, HEAD, POST")
 		h.Set("Access-Control-Allow-Headers", "Content-Type")

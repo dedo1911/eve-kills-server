@@ -64,7 +64,7 @@ GET  /v1/killmails/batch?ids=1,2,3       killmails by ID, as one object keyed by
 POST /v1/killmails/batch                 same, body {"ids": [1, 2, 3]}
 GET  /v1/killmails?after=0&limit=1000    JSON Lines: the whole archive in ID order, a page at a time
 GET  /v1/killmails/search?systems=1,2    JSON Lines: killmails by system, ship, character, corporation,
-                                         alliance, time, value and flags, newest first
+                                         alliance, time, value and flags, newest first or by value
 POST /v1/killmails/search                same, body {"systems": [...], ...} or {"filters": [{...}, ...]}
 GET  /v1/days                            per UTC day: killmails stored, history import state
 GET  /v1/days/{YYYYMMDD}                 JSON Lines: every killmail of a UTC day (by killmail_time)
@@ -170,6 +170,62 @@ The eight `/v1/characters/` routes before `/intel` also answer under
   goes on while `X-More` is `true`. `X-Complete` is `false` until the
   history import has finished a pass and both the participant and the
   search index are complete.
+- **Search by value.** `sort=value` (in a POST body `"sort": "value"`, at
+  the top level beside `limit`) lists the killmails the same conditions
+  select by `zkb.totalValue`, highest first, and on equal values by
+  killmail ID, highest first; `sort=newest` is the default. A killmail
+  without a value, an archived one the value pass has not reached, is left
+  out, where the newest-first order counts it as worth 0. A set without
+  `from` takes the last 90 days, from midnight UTC 90 days ago as the
+  activity counts them, so a set with no list is accepted too; `to`, the
+  record filters and `filters` work as above. While a page is full,
+  `X-More` is `true` and `X-Next-Before` and `X-Next-Before-Value` hold the
+  ID and the exact value of the last killmail sent, to pass as `before` and
+  `before_value`, always both. They are a place in the order by value, so
+  the same killmail need not be stored to page past it.
+
+  No index holds the killmails by value, and none was added: the value is
+  only in the record, and the value pass would have to rewrite index
+  entries it now leaves alone. So every page walks the whole window of its
+  sets as the newest-first search does, reads the record of every killmail
+  the indexes select, and keeps the best `limit` + 1 in a heap: the memory
+  follows the page, the time follows the window. The walk reads at most
+  1,000,000 index entries and records, about 500,000 killmails. Past that
+  `X-Truncated` is `true` and the ranking covers only the newest part of
+  the window, the killmails from the day in `X-Scanned-From` (`YYYYMMDD`,
+  that day partly) on; a client shows that date or narrows the search.
+  `X-Truncated` is `false` otherwise, and absent from the newest-first
+  order.
+
+  Measured on a desktop, on a synthetic database of 90 days at the real
+  volume (1,454,850 killmails, 16,165 a day, where the public instance had
+  1,454,846 over the 90 days to 1 December 2026), with 1 to 300 attackers
+  and 4 to 19 item lines a killmail and Zipf-distributed characters,
+  corporations, alliances, systems and ships, 1.1 GB compacted with every
+  index, and the default 256 MiB cache: the cost is about 5 µs a killmail
+  when the killmails selected are most of the days' (one record after the
+  other in the same blocks) and 15 to 45 µs when they are sparse (nearly a
+  block for each record). "Cold" below is an empty Pebble cache with the
+  files in the operating system's page cache; it costs about what warm
+  does, since 90 days do not fit the cache. A page of 100 took 0.4 to 0.6 s for every
+  killmail of 7 days (113,000), 2.6 s for 30 days (485,000, just under the
+  cap) and 2.6 s for 90 days, stopped at the cap on the newest 31 days; an
+  alliance with 621,000 killmails in 90 days 3.7 s, stopped on the newest
+  70 days, and the same alliance's kills over 30 days (179,000) 1.5 s;
+  52,000 killmails of a smaller alliance 1.6 s, 83,000 of a character 2.1
+  s, 90,000 of a system 2.1 s, 191,000 of 90 systems (a region) 2.9 s, and
+  the same 90 systems over 7 days (15,000) 60 ms warm and 230 ms cold. The
+  same searches newest first take 0.1 to 6 ms a page. On the public
+  instance Goonswarm Federation had at most 187,000 kills and losses in
+  those 90 days and Jita 33,000: well under the cap. The synthetic numbers
+  say how the walk scales, not what production will measure.
+
+  An explicit `from` is not bounded, so that an entity's most expensive
+  killmails of all time can be asked. For a big entity over years the cap
+  then means up to 500,000 records spread over the whole archive, each
+  nearly a block of its own: at the sparse rate above, 10 to 20 seconds of
+  CPU for one page with the files in memory, and more when they have to be
+  read from the volume. That case is an extrapolation, not measured.
 - **All-time statistics.** `/stats/alltime` answers like eve-kill's
   `/characters/{id}/stats?type=alltime` (and `/corporations/{id}/stats/alltime`,
   `/alliances/{id}/stats/alltime`), so a client of eve-kill switches by

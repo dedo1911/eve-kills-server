@@ -139,6 +139,45 @@ func Build(esi, zkb []byte) ([]byte, error) {
 	return buf.Bytes(), nil
 }
 
+// ZKBOf returns the zkb object of a stored record without decoding the
+// rest: Build puts it last, so it runs from the last "zkb" key to the
+// record's closing brace. It returns nil for a record not shaped that way.
+// The slice shares rec's memory.
+func ZKBOf(rec []byte) []byte {
+	const key = `"zkb":`
+	i := bytes.LastIndex(rec, []byte(key))
+	if i < 0 {
+		return nil
+	}
+	z := rec[i+len(key):]
+	if len(z) < 3 || z[0] != '{' || z[len(z)-2] != '}' || z[len(z)-1] != '}' {
+		return nil
+	}
+	return z[:len(z)-1]
+}
+
+// TimeOf reads the killmail_time of an ESI killmail or a stored record. It
+// looks for the field rather than decoding the attackers before it, and
+// decodes the whole killmail only when that fails.
+func TimeOf(rec []byte) (time.Time, error) {
+	const key = `"killmail_time":"`
+	if i := bytes.Index(rec, []byte(key)); i >= 0 {
+		v := rec[i+len(key):]
+		if j := bytes.IndexByte(v, '"'); j > 0 {
+			if t, err := time.Parse(time.RFC3339Nano, string(v[:j])); err == nil {
+				return t, nil
+			}
+		}
+	}
+	var k struct {
+		Time time.Time `json:"killmail_time"`
+	}
+	if err := json.Unmarshal(rec, &k); err != nil {
+		return time.Time{}, fmt.Errorf("killmail: %w", err)
+	}
+	return k.Time, nil
+}
+
 // Split takes a stored record apart again: the ESI killmail without zkb,
 // and the zkb object. CCP sends the ESI fields in alphabetical order, and
 // encoding/json writes a map in the same order, so the ESI part comes out
