@@ -68,7 +68,7 @@ Italian on why.
 cmd/eve-kills-server   main: flags, the loops, the two HTTP servers
 internal/r2z2          R2Z2 client: shared rate limiter, Urgent priority, 403/429 hold
 internal/ingest        live feed, backfill, history import, value pass and item prices, stats backfill
-internal/store         Pebble keys, day, participant and search indexes, statistics, versions
+internal/store         Pebble keys, day, participant, search and value indexes, statistics, versions
 internal/stats         statistics records, the activity heatmap keys and the summing merge operator
 internal/intel         Pilot Intel: per character counters of the last 92 days, security bands
 internal/killmail      killmail parsing and the stored record format
@@ -111,6 +111,12 @@ scripts/bands.py       internal/intel/bands.go from the SDE (task bands)
   value pass and the statistics on 96 million killmails. Bump one only when the stored data
   is really wrong, and say so in the commit. `intelVersion` and `activityVersion` are the
   cheap ones: their backfills read only the 92 days kept, a few minutes.
+  `valueIndexVersion` walks every killmail too, about an hour, but newest day first: the
+  last 90 days are back in the index within minutes and searches scan until then.
+- **The value index follows the record.** Unlike the other indexes, its keys
+  hold the value, so every write that replaces a record with another value
+  (`putFeed`, `PutComputed`) must delete the old keys and set the new ones in
+  the same batch (`valueReplace`). A new record writer must too.
 - **Keys are documented.** Every key prefix is listed in README's Storage
   section. A new one goes there, and must not collide with the others.
 - **Live data is never overwritten by computed data.** A killmail from the

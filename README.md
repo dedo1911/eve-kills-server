@@ -748,6 +748,17 @@ participant index is complete. It reads the same records, so it should take
 about as long, an hour for the whole archive (expected, not measured yet).
 `evekills_search_index_complete` turns 1 when it is done.
 
+The value index (see Storage) is written with each killmail with a value
+too, and a database filled before it existed is indexed by its own
+backfill, started once the search index is complete. It walks the day
+index from the newest day back, under the write lock a batch at a time,
+so the recent windows that a search by value asks most are complete
+first: a search whose window starts after the day the backfill has
+reached is read from the index already, the others scan until then. A
+database created empty starts with it done.
+`evekills_value_index_backfill_day_timestamp_seconds` says how far back it
+has got and `evekills_value_index_complete` turns 1 when it is done.
+
 The history import walks back to 2007: 6,930 days, about 30 GB downloaded,
 at about three seconds a day on the busy years. Expect seven to eight hours.
 The backfill shares the request budget with it, so its 100,000 files take
@@ -784,6 +795,12 @@ g <kind:1> <id:4> <role:1> <day:4> <id:8>
                     search index, empty value: kind is solar system (role 0) or
                     ship type, role kill (an attacker flew it) or loss (the victim's)
 m search-index      search index layout version, done flag and backfill position
+V <kind:1> <id:4> <role:1> <day:4> <^value:8> <^id:8>
+                    value index, empty value: the search index's systems and ship types,
+                    each day's killmails by zkb.totalValue, highest first, then highest ID
+W <day:4> <^value:8> <^id:8>
+                    value index of every killmail with a value, by day
+m value-index       value index layout version, done flag and backfill position (day and ID)
 p <type:4>          zKillboard's price history of a type: fetch time, current price, days, prices
 v <id:8>            archived killmail waiting for its values, empty value
 m values            value pass version, done flag and walk position
@@ -837,6 +854,22 @@ new `searchIndexVersion` drops and rebuilds it alone, and a new
 one key. The value pass rewrites records but never the system or the
 ships, so it writes no entries.
 
+The value index (V and W) lists each day's killmails by value under the
+search index's systems and ship types, and all of them under W. `^value`
+is the float64 of `zkb.totalValue` in an order-preserving form (sign bit
+set for a positive number, every bit flipped for a negative one),
+inverted, and `^id` the killmail ID inverted, so a day read forward is the
+order of the search by value: highest value first, then highest ID. The
+value is the exact float64, not cents: the search's cursor
+(`before_value`) is exact, and some computed values have more than two
+decimals. A killmail without a value has no entries. Unlike the other
+indexes this one follows the record: the live feed replacing an archived
+copy, the feed sending a killmail again with another value, and the value
+pass rewriting a killmail (every one, at a new `valuesVersion`) delete the
+old entries and write the new ones in the batch that writes the record. A
+killmail is never deleted, so its entries are not either. A new
+`valueIndexVersion` drops V and W and walks again.
+
 ### Size
 
 Measured on 878,000 real killmails (October and November 2026) after a full
@@ -853,6 +886,7 @@ in November 2026:
 | growth | about 1.6 GB a year (5 to 6 million killmails) |
 | participant index | at most about 6 GB |
 | search index | about 4 to 6 GB, estimated |
+| value index | about 5 to 7 GB, synthetic estimate |
 | statistics | at most about 4 GB |
 | prices of the item lines | about 7 to 9 GB, estimated |
 | Pilot Intel, the 92 days kept | about 76 MB |
@@ -871,6 +905,17 @@ about 4 to 6 keys a killmail. At the 10 bytes a key the characters took,
 that is 40 to 60 bytes a killmail, 4 to 6 GB over the archive, and less in
 practice: a system or a ship type has far more killmails than a character,
 so its keys sit closer together.
+
+The value index was measured on a synthetic week at the real volume
+(113,155 killmails, compacted): 10.6 bytes a V key, against 4.8 for the
+same keys of the search index, because the value and the ID in the middle
+of the key do not repeat from one key to the next, and 8.8 bytes a
+killmail for W. At the 4 to 6 search keys a killmail of the real archive
+(the synthetic attackers fly more ships: 9.6 keys) that is 50 to 75 bytes
+a killmail, 5 to 7 GB over the 96.4 million. Indexing characters,
+corporations and alliances too would add about 12 keys a killmail, over
+12 GB, which is why it is not done: those searches are answered as
+"Search by value" says.
 
 The statistics were measured on 28 consecutive days of June 2025 (483,000
 killmails): 3.7 bytes a killmail for the totals, 11.7 for the ships and
@@ -1036,6 +1081,9 @@ On `ADMIN_ADDR`, `/metrics`:
 - `evekills_search_index_complete`, `evekills_search_index_backfill_after_killmail_id`,
   `evekills_search_index_backfill_target_killmail_id`,
   `evekills_search_index_backfill_killmails_total`: the backfill of the search index
+- `evekills_value_index_complete`, `evekills_value_index_backfill_day_timestamp_seconds`,
+  `evekills_value_index_backfill_target_killmails`,
+  `evekills_value_index_backfill_killmails_total`: the backfill of the value index
 - `evekills_values_killmails_total{result=computed|kept}`, `evekills_values_walk_after_killmail_id`,
   `evekills_values_walk_target_killmail_id`, `evekills_values_complete`: the value pass
 - `evekills_prices_types`, `evekills_prices_requests_total{code}`, `evekills_prices_blocked`:

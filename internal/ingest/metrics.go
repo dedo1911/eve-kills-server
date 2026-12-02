@@ -10,67 +10,71 @@ import (
 // Metrics are the ingest counters. NewMetrics(nil) makes unregistered ones,
 // for tests.
 type Metrics struct {
-	requests          *prometheus.CounterVec
-	reqTime           *prometheus.HistogramVec
-	liveNext          prometheus.Gauge
-	livePointer       prometheus.Gauge
-	liveKillmails     *prometheus.CounterVec
-	liveSkipped       *prometheus.CounterVec
-	liveUploaded      prometheus.Gauge
-	historyDays       *prometheus.CounterVec
-	historyKillmails  *prometheus.CounterVec
-	historyPending    prometheus.Gauge
-	historyLastSync   prometheus.Gauge
-	backfillNext      prometheus.Gauge
-	backfillKillmails *prometheus.CounterVec
-	blocked           prometheus.Gauge
-	zkillKillmails    prometheus.Gauge
-	zkillDays         prometheus.Gauge
-	daysImported      prometheus.Gauge
-	oldestImported    prometheus.Gauge
-	indexDone         prometheus.Gauge
-	indexAfter        prometheus.Gauge
-	indexTarget       prometheus.Gauge
-	indexKillmails    prometheus.Counter
-	searchDone        prometheus.Gauge
-	searchAfter       prometheus.Gauge
-	searchTarget      prometheus.Gauge
-	searchKillmails   prometheus.Counter
-	valuesKillmails   *prometheus.CounterVec
-	valuesAfter       prometheus.Gauge
-	valuesTarget      prometheus.Gauge
-	valuesDone        prometheus.Gauge
-	priceTypes        prometheus.Gauge
-	priceRequests     *prometheus.CounterVec
-	priceBlocked      prometheus.Gauge
-	linePrices        *prometheus.CounterVec
-	linePricesAfter   prometheus.Gauge
-	linePricesTarget  prometheus.Gauge
-	linePricesDone    prometheus.Gauge
-	statsDone         prometheus.Gauge
-	statsAfter        prometheus.Gauge
-	statsTarget       prometheus.Gauge
-	statsKillmails    prometheus.Counter
-	intelDone         prometheus.Gauge
-	intelAfter        prometheus.Gauge
-	intelDay          prometheus.Gauge
-	intelTarget       prometheus.Gauge
-	intelKillmails    prometheus.Counter
-	intelExpired      prometheus.Counter
-	intelExpiry       prometheus.Gauge
-	intelExpiryAt     prometheus.Gauge
-	monthlyDone       prometheus.Gauge
-	monthlyAfter      prometheus.Gauge
-	monthlyTarget     prometheus.Gauge
-	monthlyKillmails  prometheus.Counter
-	activityDone      prometheus.Gauge
-	activityAfter     prometheus.Gauge
-	activityDay       prometheus.Gauge
-	activityTarget    prometheus.Gauge
-	activityKillmails prometheus.Counter
-	activityExpired   prometheus.Counter
-	activityExpiry    prometheus.Gauge
-	activityExpiryAt  prometheus.Gauge
+	requests            *prometheus.CounterVec
+	reqTime             *prometheus.HistogramVec
+	liveNext            prometheus.Gauge
+	livePointer         prometheus.Gauge
+	liveKillmails       *prometheus.CounterVec
+	liveSkipped         *prometheus.CounterVec
+	liveUploaded        prometheus.Gauge
+	historyDays         *prometheus.CounterVec
+	historyKillmails    *prometheus.CounterVec
+	historyPending      prometheus.Gauge
+	historyLastSync     prometheus.Gauge
+	backfillNext        prometheus.Gauge
+	backfillKillmails   *prometheus.CounterVec
+	blocked             prometheus.Gauge
+	zkillKillmails      prometheus.Gauge
+	zkillDays           prometheus.Gauge
+	daysImported        prometheus.Gauge
+	oldestImported      prometheus.Gauge
+	indexDone           prometheus.Gauge
+	indexAfter          prometheus.Gauge
+	indexTarget         prometheus.Gauge
+	indexKillmails      prometheus.Counter
+	searchDone          prometheus.Gauge
+	searchAfter         prometheus.Gauge
+	searchTarget        prometheus.Gauge
+	searchKillmails     prometheus.Counter
+	valuesKillmails     *prometheus.CounterVec
+	valuesAfter         prometheus.Gauge
+	valuesTarget        prometheus.Gauge
+	valuesDone          prometheus.Gauge
+	priceTypes          prometheus.Gauge
+	priceRequests       *prometheus.CounterVec
+	priceBlocked        prometheus.Gauge
+	linePrices          *prometheus.CounterVec
+	linePricesAfter     prometheus.Gauge
+	linePricesTarget    prometheus.Gauge
+	linePricesDone      prometheus.Gauge
+	statsDone           prometheus.Gauge
+	statsAfter          prometheus.Gauge
+	statsTarget         prometheus.Gauge
+	statsKillmails      prometheus.Counter
+	intelDone           prometheus.Gauge
+	intelAfter          prometheus.Gauge
+	intelDay            prometheus.Gauge
+	intelTarget         prometheus.Gauge
+	intelKillmails      prometheus.Counter
+	intelExpired        prometheus.Counter
+	intelExpiry         prometheus.Gauge
+	intelExpiryAt       prometheus.Gauge
+	monthlyDone         prometheus.Gauge
+	monthlyAfter        prometheus.Gauge
+	monthlyTarget       prometheus.Gauge
+	monthlyKillmails    prometheus.Counter
+	activityDone        prometheus.Gauge
+	activityAfter       prometheus.Gauge
+	activityDay         prometheus.Gauge
+	activityTarget      prometheus.Gauge
+	activityKillmails   prometheus.Counter
+	activityExpired     prometheus.Counter
+	activityExpiry      prometheus.Gauge
+	activityExpiryAt    prometheus.Gauge
+	valueIndexDone      prometheus.Gauge
+	valueIndexDay       prometheus.Gauge
+	valueIndexTarget    prometheus.Gauge
+	valueIndexKillmails prometheus.Counter
 }
 
 // NewMetrics creates the metrics and registers them on reg when it is not
@@ -322,6 +326,22 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			Name: "evekills_intel_expiry_timestamp_seconds",
 			Help: "When the last expiry pass over the Pilot Intel keys ended, 0 before the first.",
 		}),
+		valueIndexDone: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_value_index_complete",
+			Help: "1 once every stored killmail is in the value index (the search by value).",
+		}),
+		valueIndexDay: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_value_index_backfill_day_timestamp_seconds",
+			Help: "Midnight UTC of the day the value index backfill is walking, newest day first, 0 before it starts; a search by value whose window starts after it is read from the index.",
+		}),
+		valueIndexTarget: prometheus.NewGauge(prometheus.GaugeOpts{
+			Name: "evekills_value_index_backfill_target_killmails",
+			Help: "Killmails stored on the days the value index backfill had left when it started.",
+		}),
+		valueIndexKillmails: prometheus.NewCounter(prometheus.CounterOpts{
+			Name: "evekills_value_index_backfill_killmails_total",
+			Help: "Killmails the value index backfill has walked, with a value or not.",
+		}),
 	}
 	// Every result starts at 0: rate() and increase() count nothing for a
 	// series until its second sample, so a series born at its first Add
@@ -352,7 +372,8 @@ func NewMetrics(reg prometheus.Registerer) *Metrics {
 			m.intelExpired, m.intelExpiry, m.intelExpiryAt,
 			m.monthlyDone, m.monthlyAfter, m.monthlyTarget, m.monthlyKillmails,
 			m.activityDone, m.activityAfter, m.activityDay, m.activityTarget, m.activityKillmails,
-			m.activityExpired, m.activityExpiry, m.activityExpiryAt)
+			m.activityExpired, m.activityExpiry, m.activityExpiryAt,
+			m.valueIndexDone, m.valueIndexDay, m.valueIndexTarget, m.valueIndexKillmails)
 	}
 	return m
 }

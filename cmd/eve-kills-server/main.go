@@ -427,9 +427,10 @@ func run() error {
 			errc <- fmt.Errorf("intel: %w", err)
 		}
 	})
-	// The two index backfills one after the other: both read every record.
+	// The index backfills one after the other: they all read every record.
 	ix := &ingest.Indexer{Store: st, Log: log.With("component", "index"), Metrics: im}
 	sx := &ingest.Indexer{Store: st, Log: log.With("component", "search-index"), Metrics: im, Search: true}
+	vx := &ingest.ValueIndexer{Store: st, Log: log.With("component", "value-index"), Metrics: im}
 	wg.Go(func() {
 		if err := ix.Run(ingestCtx); err != nil {
 			errc <- fmt.Errorf("index backfill: %w", err)
@@ -440,6 +441,13 @@ func run() error {
 		}
 		if err := sx.Run(ingestCtx); err != nil {
 			errc <- fmt.Errorf("search index backfill: %w", err)
+			return
+		}
+		if ingestCtx.Err() != nil {
+			return
+		}
+		if err := vx.Run(ingestCtx); err != nil {
+			errc <- fmt.Errorf("value index backfill: %w", err)
 		}
 	})
 	if *history {
