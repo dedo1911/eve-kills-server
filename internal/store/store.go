@@ -29,6 +29,7 @@
 //	e, m monthly        which killmails the monthly statistics count, see monthly.go
 //	H                   activity per UTC hour of the last 92 days (package stats)
 //	G, m activity       which killmails the activity counts, see activity.go
+//	V, W, m value-index the killmails by value, see valueindex.go
 //
 // Integers are big-endian, so keys sort by number. One process owns the
 // directory; writers are serialized inside it.
@@ -159,6 +160,10 @@ type Store struct {
 	activityAfter  atomic.Int64
 	activityStored atomic.Int64
 
+	valueDone  atomic.Bool
+	valueDay   atomic.Uint32
+	valueAfter atomic.Int64
+
 	// pricesMarked counts the killmails waiting for their prices (a keys).
 	pricesMarked atomic.Int64
 }
@@ -228,6 +233,10 @@ func Open(dir string, o Options) (*Store, error) {
 		return nil, err
 	}
 	if err := s.openActivity(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	if err := s.openValueIndex(); err != nil {
 		db.Close()
 		return nil, err
 	}
@@ -354,7 +363,9 @@ func (s *Store) putFeed(km Killmail, seq, uploadedAt int64, cursorKey, cursor []
 			if err := s.activityReplace(b, km.ID, old, km.Record); err != nil {
 				return false, false, err
 			}
+			s.valueReplace(b, km.ID, old, km.Record)
 		} else {
+			s.valueNew(b, km.ID, km.Record)
 			s.statsNew(b, km.ID, km.Record)
 			s.monthlyNew(b, km.ID, km.Record)
 			activityCounted += s.activityNew(b, km)
@@ -503,6 +514,7 @@ func (s *Store) PutHistory(kms []Killmail) (inserted int, err error) {
 		b.Set(dayKey(km.Day, km.ID), nil, nil)
 		b.Set(pendingKey(km.ID), nil, nil)
 		s.index(b, km)
+		s.valueNew(b, km.ID, km.Record)
 		s.statsNew(b, km.ID, km.Record)
 		s.monthlyNew(b, km.ID, km.Record)
 		activityCounted += s.activityNew(b, km)

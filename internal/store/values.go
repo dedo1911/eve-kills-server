@@ -173,8 +173,9 @@ type Computed struct {
 // marks, with the walk's position when st is set. A killmail whose stored
 // copy no longer comes from the archive (the live feed or its backfill
 // replaced it meanwhile) keeps that copy. Only values change: the
-// participants, the system and the ships stay, so neither index gets new
-// entries here. The prices go in the same batch as the record, and only
+// participants, the system and the ships stay, so neither the participant
+// nor the search index gets new entries here; the value index moves the
+// killmail to its new value. The prices go in the same batch as the record, and only
 // with it, unless the killmail already has prices (see PutPrices).
 func (s *Store) PutComputed(items []Computed, st *ValuesState) (PricesResult, error) {
 	s.mu.Lock()
@@ -204,6 +205,7 @@ func (s *Store) PutComputed(items []Computed, st *ValuesState) (PricesResult, er
 				if err := s.activityReplace(b, c.ID, old, c.Record); err != nil {
 					return PricesResult{}, err
 				}
+				s.valueReplace(b, c.ID, old, c.Record)
 				if c.Prices != nil {
 					written, err := s.setPrices(b, c.ID, c.Prices)
 					if err != nil {
