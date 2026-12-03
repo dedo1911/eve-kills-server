@@ -489,9 +489,9 @@ a second between them. At the head of the feed each one asked again six
 seconds after every 404, so the IP got twice the 404s of a single client:
 about 20 a minute, every minute, with no spike before any of the bans. The
 wait after a 404 at the head is `R2Z2_IDLE_WAIT`: six seconds times the
-replicas behind one IP. Production runs two at 12 s, one 404 every six
-seconds from the IP, at the cost of about three more seconds, on average,
-before a new killmail arrives.
+replicas behind one IP. Production ran two at 12 s, one 404 every six
+seconds from the IP, from 29 November to 3 December 2026; it now runs them
+at 30 s (below).
 
 The IP was banned again on 2 December 2026, at about 10 404s a minute.
 zKillboard's own figures for our IP over the 24 hours before showed no
@@ -499,6 +499,16 @@ other client, and Squizz pointed at `sequence.json`: the live feed read it
 after every 404, 13,460 times that day. He wants it read only at startup,
 when a client doesn't know where to begin. The live feed now reads it once
 per start.
+
+That was not the cause. On 3 December 2026 at 09:26 UTC the IP was banned
+again after 13 hours at a median of 10 404s a minute between the two
+replicas, never more than 16 in a minute, with no spike before the ban and
+one read of `sequence.json` per replica. Our traffic looked the same before
+every ban, and stayed well under the 50 404s a minute Squizz described, so
+the rule counts something we can't see from here. Until he says what,
+production waits 30 s after a 404 at the head: about 4 404s a minute from
+the IP, at the cost of about nine more seconds, on average, before a new
+killmail arrives.
 
 The limit is per IP and the cluster leaves from one, which it shares with
 every device behind the same connection. So the process holds every

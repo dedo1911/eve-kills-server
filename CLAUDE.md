@@ -51,7 +51,7 @@ commit, and `task` refuses to build it with uncommitted changes under
 commit in the kube repo (`~/repo/github/dedo1911/kube`): put the tag in
 `clusters/ore/dedo1911/eve-kills-server.yaml` and push `main`. That file
 also holds the alerts (PrometheusRule `eve-kills-server`) and the
-production settings (`R2Z2_RATE` 4, `R2Z2_IDLE_WAIT` 12s), with comments in
+production settings (`R2Z2_RATE` 4, `R2Z2_IDLE_WAIT` 30s), with comments in
 Italian on why.
 
 - Always pass `--context ore` to kubectl: the default context is a work

@@ -274,10 +274,10 @@ stat(0, 4, "Lag", "Seconds since the upload time of the newest killmail read fro
      f"time() - min({m('evekills_live_last_upload_timestamp_seconds')})", "s", 0,
      [{"color": OK, "value": None}, {"color": WARN, "value": 300}, {"color": BAD, "value": 1800}])
 stat(4, 4, "R2Z2 404s/min", "404s from R2Z2 a minute, every replica: R2Z2 bans the IP for an hour over "
-     "excessive 404s. At the head each replica asks again every R2Z2_IDLE_WAIT (12 s, so about 10 a minute "
-     "for two) and looks past a sequence missing for a minute at most once a minute.",
+     "excessive 404s. At the head each replica asks again every R2Z2_IDLE_WAIT (30 s in production, so about "
+     "4 a minute for two) and looks past a sequence missing for a minute at most once a minute.",
      f"sum({rate('evekills_r2z2_requests_total', 'code=\"404\"')}) * 60", "short", 1,
-     [{"color": OK, "value": None}, {"color": WARN, "value": 15}, {"color": BAD, "value": 30}])
+     [{"color": OK, "value": None}, {"color": WARN, "value": 6}, {"color": BAD, "value": 10}])
 stat(8, 4, "R2Z2 requests/s", "All requests to R2Z2 from every replica. We count on 10 per IP (zKillboard "
      "says 15), shared with everything that goes out from the same IP.",
      f"sum({rate('evekills_r2z2_requests_total')})", "reqps", 2,
