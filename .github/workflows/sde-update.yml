@@ -15,6 +15,11 @@ on:
   schedule:
     - cron: '30 12 * * *'
   workflow_dispatch:
+    inputs:
+      force:
+        description: Build and deploy even when nothing changed (tests the registry and kube credentials)
+        type: boolean
+        default: false
 
 concurrency:
   group: sde-update
@@ -43,12 +48,16 @@ jobs:
       - name: Compare the release of the bands with the latest
         id: check
         working-directory: src
+        env:
+          FORCE: ${{ inputs.force || false }}
         run: |
           latest=$(curl -fsSL --retry 5 --retry-all-errors https://sde.evetech.net/tranquility/latest/ | jq -er .release)
           [[ $latest =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "unexpected release: $latest"; exit 1; }
           have=$(head -1 "$BANDS" | grep -oP 'release \K[0-9]{8}T[0-9]{6}Z')
           echo "bands from $have, latest $latest"
-          if [[ ! $latest > $have ]]; then
+          if [ "$FORCE" = true ]; then
+            echo "forced run: rebuild and deploy whatever the bands say" | tee -a "$GITHUB_STEP_SUMMARY"
+          elif [[ ! $latest > $have ]]; then
             echo "up to date" | tee -a "$GITHUB_STEP_SUMMARY"
             echo "update=false" >> "$GITHUB_OUTPUT"
             exit 0
@@ -80,6 +89,8 @@ jobs:
         if: steps.check.outputs.update == 'true'
         id: bands
         working-directory: src
+        env:
+          FORCE: ${{ inputs.force || false }}
         run: |
           python3 -I scripts/bands.py > "$BANDS.new"
           runs() { grep -P '^\t\{' "$1"; }
@@ -88,6 +99,8 @@ jobs:
           [ -z "$(gofmt -l internal/intel)" ] || { echo "bands.go is not gofmt-clean"; exit 1; }
           go vet ./internal/intel/ && go test ./internal/intel/
           echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          if [ "$changed" = true ] || [ "$FORCE" = true ]; then build=true; else build=false; fi
+          echo "build=$build" >> "$GITHUB_OUTPUT"
           echo "systems moved across a band: $changed" | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Commit the bands to main
@@ -109,7 +122,7 @@ jobs:
           git push -q origin HEAD:main
 
       - name: Check out the kube repo
-        if: steps.bands.outputs.changed == 'true'
+        if: steps.bands.outputs.build == 'true'
         uses: actions/checkout@v4
         with:
           repository: dedo1911/kube
@@ -117,7 +130,7 @@ jobs:
           path: kube
 
       - name: Check that main differs from the deployed commit only in the bands
-        if: steps.bands.outputs.changed == 'true'
+        if: steps.bands.outputs.build == 'true'
         id: deployed
         run: |
           tag=$(grep -oP "image: \Q$IMAGE\E:\K\S+" "kube/$MANIFEST")
@@ -135,7 +148,7 @@ jobs:
           fi
 
       - name: Build and push the image
-        if: steps.bands.outputs.changed == 'true'
+        if: steps.bands.outputs.build == 'true'
         id: image
         working-directory: src
         env:
@@ -150,7 +163,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
 
       - name: Deploy the new tag
-        if: steps.bands.outputs.changed == 'true'
+        if: steps.bands.outputs.build == 'true'
         working-directory: kube
         env:
           OLD: ${{ steps.deployed.outputs.tag }}
@@ -159,6 +172,13 @@ jobs:
         run: |
           git config user.name 'github-actions[bot]'
           git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          if [ "$NEW" = "$OLD" ]; then
+            # A forced run that rebuilt the deployed tag: nothing to commit,
+            # but check that KUBE_TOKEN may push.
+            git push --dry-run origin HEAD:main
+            echo "$IMAGE:$NEW is already deployed; push access to kube checked" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
           for i in 1 2 3 4 5; do
             git fetch -q origin main && git reset -q --hard origin/main
             # Someone deployed another tag meanwhile: theirs wins.

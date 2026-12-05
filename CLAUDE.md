@@ -77,6 +77,9 @@ deployed commit; otherwise the run fails and the release is by hand.
 Secrets: `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, `KUBE_TOKEN` (contents
 write on dedo1911/kube).
 
+The `force` input of a run by hand builds and deploys main even when no
+system changed band, under the same check on the build inputs.
+
 ## Layout
 
 ```
