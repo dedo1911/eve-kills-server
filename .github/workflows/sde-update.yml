@@ -1,0 +1,172 @@
+# Every day at 12:30 UTC, after CCP publishes the day's SDE (around 11:07),
+# regenerate internal/intel/bands.go from eve-sde-server once it serves the
+# latest release (its own workflow deploys that at the same hour), and
+# commit it to main. When a system moved across a band, also build the
+# image and deploy it by moving the tag in the kube repo. That happens only
+# if the bands are the one difference from the deployed commit in the build
+# inputs: anything else on main waits for a release by hand.
+#
+# Secrets:
+#   REGISTRY_USERNAME, REGISTRY_PASSWORD  push to git.dedo1911.xyz/vip
+#   KUBE_TOKEN                            contents: write on dedo1911/kube
+name: SDE update
+
+on:
+  schedule:
+    - cron: '30 12 * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: sde-update
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  IMAGE: git.dedo1911.xyz/vip/eve-kills-server
+  MANIFEST: clusters/ore/dedo1911/eve-kills-server.yaml
+  BANDS: internal/intel/bands.go
+  SDE_URL: https://eve-sde.dedo1911.xyz
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          path: src
+
+      - name: Compare the release of the bands with the latest
+        id: check
+        working-directory: src
+        run: |
+          latest=$(curl -fsS --retry 5 --retry-all-errors https://sde.evetech.net/tranquility/latest/ | jq -er .release)
+          [[ $latest =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "unexpected release: $latest"; exit 1; }
+          have=$(head -1 "$BANDS" | grep -oP 'release \K[0-9]{8}T[0-9]{6}Z')
+          echo "bands from $have, latest $latest"
+          if [[ ! $latest > $have ]]; then
+            echo "up to date" | tee -a "$GITHUB_STEP_SUMMARY"
+            echo "update=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          { echo "update=true"; echo "latest=$latest"; } >> "$GITHUB_OUTPUT"
+
+      - name: Wait for eve-sde-server to serve the latest release
+        if: steps.check.outputs.update == 'true'
+        env:
+          LATEST: ${{ steps.check.outputs.latest }}
+        run: |
+          # Its workflow builds, pushes and deploys in 10 to 20 minutes.
+          for i in $(seq 1 75); do
+            # Empty when the request fails, and "" sorts before any release.
+            serving=$(curl -fsS "$SDE_URL/v1/meta" | jq -r .release) || serving=
+            [[ $serving < $LATEST ]] || { echo "eve-sde-server serves $serving"; exit 0; }
+            echo "eve-sde-server serves ${serving:-nothing}, waiting"
+            sleep 60
+          done
+          echo "eve-sde-server still does not serve $LATEST"; exit 1
+
+      - uses: actions/setup-go@v5
+        if: steps.check.outputs.update == 'true'
+        with:
+          go-version-file: src/go.mod
+          cache-dependency-path: src/go.sum
+
+      - name: Regenerate the bands
+        if: steps.check.outputs.update == 'true'
+        id: bands
+        working-directory: src
+        run: |
+          python3 -I scripts/bands.py > "$BANDS.new"
+          runs() { grep -P '^\t\{' "$1"; }
+          if diff -q <(runs "$BANDS") <(runs "$BANDS.new") >/dev/null; then changed=false; else changed=true; fi
+          mv "$BANDS.new" "$BANDS"
+          [ -z "$(gofmt -l internal/intel)" ] || { echo "bands.go is not gofmt-clean"; exit 1; }
+          go vet ./internal/intel/ && go test ./internal/intel/
+          echo "changed=$changed" >> "$GITHUB_OUTPUT"
+          echo "systems moved across a band: $changed" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit the bands to main
+        if: steps.check.outputs.update == 'true'
+        working-directory: src
+        env:
+          RELEASE: ${{ steps.check.outputs.latest }}
+          CHANGED: ${{ steps.bands.outputs.changed }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git diff --quiet && { echo "nothing to commit"; exit 0; }
+          if [ "$CHANGED" = true ]; then
+            body="Some solar systems moved across a security band in this release."
+          else
+            body="No solar system changed band: only the release in the header moved."
+          fi
+          git commit -q -m "Regenerate the security bands from SDE $RELEASE" -m "$body" -- "$BANDS"
+          git push -q origin HEAD:main
+
+      - name: Check out the kube repo
+        if: steps.bands.outputs.changed == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: dedo1911/kube
+          token: ${{ secrets.KUBE_TOKEN }}
+          path: kube
+
+      - name: Check that main differs from the deployed commit only in the bands
+        if: steps.bands.outputs.changed == 'true'
+        id: deployed
+        run: |
+          tag=$(grep -oP "image: \Q$IMAGE\E:\K\S+" "kube/$MANIFEST")
+          [[ $tag =~ ^[0-9a-f]{12}$ ]] || { echo "unexpected deployed tag: $tag"; exit 1; }
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          cd src
+          other=$(git diff --name-only "$tag" HEAD -- cmd internal go.mod go.sum Dockerfile .dockerignore ":!$BANDS")
+          if [ -n "$other" ]; then
+            {
+              echo "main has build changes not deployed since $tag besides the bands:"
+              echo "$other"
+              echo "The bands are committed; release by hand (task, then the tag in the kube repo)."
+            } | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+      - name: Build and push the image
+        if: steps.bands.outputs.changed == 'true'
+        id: image
+        working-directory: src
+        env:
+          REGISTRY_USERNAME: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+        run: |
+          tag=$(git rev-parse --short=12 HEAD)
+          echo "$REGISTRY_PASSWORD" | docker login git.dedo1911.xyz -u "$REGISTRY_USERNAME" --password-stdin
+          docker build --platform linux/amd64 --build-arg VERSION="$tag" -t "$IMAGE:latest" -t "$IMAGE:$tag" .
+          docker push "$IMAGE:$tag"
+          docker push "$IMAGE:latest"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+
+      - name: Deploy the new tag
+        if: steps.bands.outputs.changed == 'true'
+        working-directory: kube
+        env:
+          OLD: ${{ steps.deployed.outputs.tag }}
+          NEW: ${{ steps.image.outputs.tag }}
+          RELEASE: ${{ steps.check.outputs.latest }}
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          for i in 1 2 3 4 5; do
+            git fetch -q origin main && git reset -q --hard origin/main
+            # Someone deployed another tag meanwhile: theirs wins.
+            grep -qF "image: $IMAGE:$OLD" "$MANIFEST" || { echo "the deployed tag changed while building, not deploying $NEW"; exit 1; }
+            sed -i "s|image: $IMAGE:$OLD|image: $IMAGE:$NEW|" "$MANIFEST"
+            git commit -qam "eve-kills-server: $NEW, security bands from SDE $RELEASE"
+            git push -q origin HEAD:main && break
+            [ $i = 5 ] && exit 1
+            sleep $((i * 10))
+          done
+          echo "deployed $IMAGE:$NEW" | tee -a "$GITHUB_STEP_SUMMARY"

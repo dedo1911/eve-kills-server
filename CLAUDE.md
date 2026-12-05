@@ -45,7 +45,8 @@ requests to zKillboard and to this server, so it is opt-in.
 ## Releasing
 
 Images are built on this PC and pushed to
-`git.dedo1911.xyz/vip/eve-kills-server`; there is no CI. The tag is the
+`git.dedo1911.xyz/vip/eve-kills-server`; the only CI is the SDE update
+below. The tag is the
 commit, and `task` refuses to build it with uncommitted changes under
 `cmd/`, `internal/`, the module files or the Dockerfile. Deploying is a
 commit in the kube repo (`~/repo/github/dedo1911/kube`): put the tag in
@@ -61,6 +62,20 @@ Italian on why.
 - The rollout takes the replicas one at a time. A restart is ready at once;
   a replica on an empty volume stays unready for the seven to eight hours of
   the history import, while the other answers.
+
+### SDE update in GitHub Actions
+
+`.github/workflows/sde-update.yml` runs every day at 12:30 UTC (and by hand
+from the Actions tab). When `sde.evetech.net` has a release newer than the
+one in the header of `internal/intel/bands.go`, it waits (up to 75 minutes)
+for eve-sde-server to serve it, runs `scripts/bands.py` and commits the
+file to main as `github-actions[bot]`: pull before working. When a system
+changed band, it also builds the image and moves the tag in
+`clusters/ore/dedo1911/eve-kills-server.yaml` on `main` of the kube repo,
+but only if the bands are the one change in the build inputs since the
+deployed commit; otherwise the run fails and the release is by hand.
+Secrets: `REGISTRY_USERNAME`, `REGISTRY_PASSWORD`, `KUBE_TOKEN` (contents
+write on dedo1911/kube).
 
 ## Layout
 
