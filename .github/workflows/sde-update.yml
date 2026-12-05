@@ -44,7 +44,7 @@ jobs:
         id: check
         working-directory: src
         run: |
-          latest=$(curl -fsS --retry 5 --retry-all-errors https://sde.evetech.net/tranquility/latest/ | jq -er .release)
+          latest=$(curl -fsSL --retry 5 --retry-all-errors https://sde.evetech.net/tranquility/latest/ | jq -er .release)
           [[ $latest =~ ^[0-9]{8}T[0-9]{6}Z$ ]] || { echo "unexpected release: $latest"; exit 1; }
           have=$(head -1 "$BANDS" | grep -oP 'release \K[0-9]{8}T[0-9]{6}Z')
           echo "bands from $have, latest $latest"
@@ -63,7 +63,7 @@ jobs:
           # Its workflow builds, pushes and deploys in 10 to 20 minutes.
           for i in $(seq 1 75); do
             # Empty when the request fails, and "" sorts before any release.
-            serving=$(curl -fsS "$SDE_URL/v1/meta" | jq -r .release) || serving=
+            serving=$(curl -fsSL "$SDE_URL/v1/meta" | jq -r .release) || serving=
             [[ $serving < $LATEST ]] || { echo "eve-sde-server serves $serving"; exit 0; }
             echo "eve-sde-server serves ${serving:-nothing}, waiting"
             sleep 60
