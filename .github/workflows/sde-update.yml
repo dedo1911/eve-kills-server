@@ -175,6 +175,8 @@ jobs:
           if [ "$NEW" = "$OLD" ]; then
             # A forced run that rebuilt the deployed tag: nothing to commit,
             # but check that KUBE_TOKEN may push.
+            # Fetch first: another repo may have pushed to kube since the checkout.
+            git fetch -q origin main && git reset -q --hard origin/main
             git push --dry-run origin HEAD:main
             echo "$IMAGE:$NEW is already deployed; push access to kube checked" | tee -a "$GITHUB_STEP_SUMMARY"
             exit 0
