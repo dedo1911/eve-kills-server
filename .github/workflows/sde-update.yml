@@ -1,10 +1,17 @@
-# Every day at 12:30 UTC, after CCP publishes the day's SDE (around 11:07),
+# When CCP publishes a new SDE (around 11:07 UTC, after the downtime),
 # regenerate internal/intel/bands.go from eve-sde-server once it serves the
-# latest release (its own workflow deploys that at the same hour), and
+# latest release (its own workflow is started at the same time), and
 # commit it to main. When a system moved across a band, also build the
 # image and deploy it by moving the tag in the kube repo. That happens only
 # if the bands are the one difference from the deployed commit in the build
 # inputs: anything else on main waits for a release by hand.
+#
+# The CronJob sde-update-dispatch in the kube repo
+# (clusters/ore/dedo1911/sde-update-dispatch.yaml) starts it: every hour it
+# calls workflow_dispatch on the repos that are behind the latest release.
+# The schedule below is only a fallback, since on a repo this quiet GitHub
+# fires it hours late or not at all. A run with nothing to do exits with
+# "up to date".
 #
 # Secrets:
 #   REGISTRY_USERNAME, REGISTRY_PASSWORD  push to git.dedo1911.xyz/vip
